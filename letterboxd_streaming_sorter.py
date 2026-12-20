@@ -28,6 +28,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
@@ -52,6 +53,7 @@ except ImportError as exc:
     ) from exc
 
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
+CACHE_SCHEMA_VERSION = 2
 
 # ---------------------------------------------------------------------------
 # Provider filtering & normalization rules
@@ -356,7 +358,7 @@ class TMDBClient:
         raise RuntimeError(f"Failed TMDB request after {max_retries} retries: {path}") from last_exc
 
     @staticmethod
-    def _has_exact_year_match(
+    def _has_strong_exact_match(
         results: list[dict[str, Any]], norm_query: str, year: int, media_type: str
     ) -> bool:
         if not norm_query:
@@ -372,7 +374,9 @@ class TMDBClient:
             if not title_matches:
                 continue
             cand_year = extract_tmdb_year(r.get(date_key))
-            if cand_year is not None and abs(cand_year - year) <= 1:
+            votes = int(r.get("vote_count") or 0)
+            pop = float(r.get("popularity") or 0.0)
+            if cand_year is not None and abs(cand_year - year) <= 1 and (votes >= 50 or pop >= 10.0):
                 return True
         return False
 
@@ -393,10 +397,11 @@ class TMDBClient:
             data = self._get("/search/movie", {"query": title, "include_adult": "false"})
             movie_results.extend(data.get("results", []))
         elif year is not None:
-            # Also check unfiltered search if exact year didn't return an exact title match
-            # within +/- 1 year (Letterboxd often uses festival premiere year vs. TMDB theatrical year,
-            # and TMDB's `year` filter can return re-releases from much earlier years).
-            if not self._has_exact_year_match(movie_results, norm_q, year, media_type="movie"):
+            # Also check unfiltered search if the year-filtered query didn't return a
+            # well-established exact match within +/- 1 year (Letterboxd often uses festival
+            # premiere year vs. TMDB theatrical year, and obscure 0-vote stubs can otherwise
+            # mask mainstream releases or subtitle variants like "Wake Up Dead Man: ...").
+            if not self._has_strong_exact_match(movie_results, norm_q, year, media_type="movie"):
                 data = self._get("/search/movie", {"query": title, "include_adult": "false"})
                 seen_ids = {r["id"] for r in movie_results}
                 for r in data.get("results", []):
@@ -408,9 +413,10 @@ class TMDBClient:
             candidates.append((score, {**r, "_media_type": "movie"}))
 
         best_movie_score = max((s for s, _ in candidates), default=0.0)
+        best_movie_votes = max((int(item.get("vote_count") or 0) for _, item in candidates), default=0)
 
-        # 2. Search TV if movie match isn't very strong (catches K-dramas, miniseries, anime)
-        if best_movie_score < 0.92:
+        # 2. Search TV if movie match isn't strong/well-established (catches K-dramas, miniseries, anime)
+        if best_movie_score < 0.98 or best_movie_votes < 20:
             tv_results: list[dict[str, Any]] = []
             if year is not None:
                 data = self._get(
@@ -421,7 +427,7 @@ class TMDBClient:
                 data = self._get("/search/tv", {"query": title, "include_adult": "false"})
                 tv_results.extend(data.get("results", []))
             elif year is not None:
-                if not self._has_exact_year_match(tv_results, norm_q, year, media_type="tv"):
+                if not self._has_strong_exact_match(tv_results, norm_q, year, media_type="tv"):
                     data = self._get("/search/tv", {"query": title, "include_adult": "false"})
                     seen_ids = {r["id"] for r in tv_results}
                     for r in data.get("results", []):
@@ -443,19 +449,35 @@ class TMDBClient:
         return top_item
 
     @staticmethod
-    def _score_candidate(query_title: str, query_year: int | None, item: dict[str, Any], media_type: str) -> float:
+    def _title_similarity(query_title: str, cand_title: str) -> float:
         norm_q = normalize_title(query_title)
-        cand_title = item.get("title") if media_type == "movie" else item.get("name")
-        orig_title = item.get("original_title") if media_type == "movie" else item.get("original_name")
+        norm_c = normalize_title(cand_title)
+        if not norm_q or not norm_c:
+            return 0.0
+        if norm_q == norm_c:
+            return 1.0
 
-        norm_cand = normalize_title(cand_title or "")
-        norm_orig = normalize_title(orig_title or "")
-        if not norm_q:
-            title_sim = 0.0
-        else:
-            sim_main = SequenceMatcher(None, norm_q, norm_cand).ratio() if norm_cand else 0.0
-            sim_orig = SequenceMatcher(None, norm_q, norm_orig).ratio() if norm_orig else 0.0
-            title_sim = max(sim_main, sim_orig)
+        sim = SequenceMatcher(None, norm_q, norm_c).ratio()
+
+        # Handle subtitle differences without splitting hyphenated words (e.g. "Kick-Ass"):
+        # Letterboxd "Wake Up Dead Man" vs. TMDB "Wake Up Dead Man: A Knives Out Mystery".
+        cand_prefix = re.split(r":|\s+[-–—]\s+", cand_title, maxsplit=1)[0]
+        if cand_prefix != cand_title and normalize_title(cand_prefix) == norm_q:
+            sim = max(sim, 0.95)
+        query_prefix = re.split(r":|\s+[-–—]\s+", query_title, maxsplit=1)[0]
+        if query_prefix != query_title and normalize_title(query_prefix) == norm_c:
+            sim = max(sim, 0.92)
+
+        return sim
+
+    @classmethod
+    def _score_candidate(cls, query_title: str, query_year: int | None, item: dict[str, Any], media_type: str) -> float:
+        cand_title = (item.get("title") if media_type == "movie" else item.get("name")) or ""
+        orig_title = (item.get("original_title") if media_type == "movie" else item.get("original_name")) or ""
+
+        sim_main = cls._title_similarity(query_title, cand_title)
+        sim_orig = cls._title_similarity(query_title, orig_title)
+        title_sim = max(sim_main, sim_orig)
 
         date_str = item.get("release_date") if media_type == "movie" else item.get("first_air_date")
         cand_year = extract_tmdb_year(date_str)
@@ -466,20 +488,28 @@ class TMDBClient:
             if diff == 0:
                 year_score = 0.25
             elif diff == 1:
-                year_score = 0.15  # Festival year vs theatrical release year
+                year_score = 0.18  # Festival premiere year vs. theatrical release year
             elif diff == 2:
                 year_score = 0.0
             else:
-                year_score = -0.30
+                year_score = -0.35
+        elif query_year is not None and cand_year is None:
+            # Penalize undated TMDB stubs when the watchlist entry has a known year
+            year_score = -0.15
         elif query_year is None:
             year_score = 0.05
 
         # Slight preference for movies on exact ties since Letterboxd is film-first
         media_bonus = 0.02 if media_type == "movie" else 0.0
-        # Tiny popularity tie-breaker (capped)
-        pop_bonus = min(float(item.get("popularity") or 0.0) / 1000.0, 0.03)
 
-        return title_sim * 0.75 + year_score + media_bonus + pop_bonus
+        # Log-scaled vote count & popularity so mainstream releases with a 1-year
+        # festival/theatrical gap beat obscure 0-vote stubs with the same title.
+        votes = max(0, int(item.get("vote_count") or 0))
+        pop = max(0.0, float(item.get("popularity") or 0.0))
+        vote_bonus = min(math.log10(votes + 1) * 0.036, 0.16)
+        pop_bonus = min(math.log10(pop + 1) * 0.02, 0.05)
+
+        return title_sim * 0.75 + year_score + media_bonus + vote_bonus + pop_bonus
 
     def get_watch_providers(self, media_type: str, tmdb_id: int, region: str) -> dict[str, Any]:
         endpoint = f"/{media_type}/{tmdb_id}/watch/providers"
@@ -624,7 +654,7 @@ def process_entry(
     if not refresh:
         with cache_lock:
             cached = cache.get(cache_key)
-        if cached is not None:
+        if cached is not None and cached.get("_cache_version") == CACHE_SCHEMA_VERSION:
             return {**entry, **cached}
 
     match = client.search_best_match(entry["name"], entry["year"])
@@ -632,6 +662,7 @@ def process_entry(
         today = dt.date.today()
         is_upcoming = entry["year"] is not None and entry["year"] > today.year
         result_payload = {
+            "_cache_version": CACHE_SCHEMA_VERSION,
             "media_type": "Unknown",
             "tmdb_id": None,
             "tmdb_title": "",
@@ -660,6 +691,7 @@ def process_entry(
     classified = classify_providers(region_data, release_date, entry["year"])
 
     result_payload = {
+        "_cache_version": CACHE_SCHEMA_VERSION,
         "media_type": "Movie" if media_type == "movie" else "TV Series",
         "tmdb_id": tmdb_id,
         "tmdb_title": tmdb_title,
@@ -1194,7 +1226,8 @@ def main() -> int:
     client = TMDBClient(token=args.token, api_key=args.api_key)
     try:
         needs_network = args.refresh or any(
-            f"{region}::{e['name']}::{e['year']}" not in cache for e in entries
+            (cache.get(f"{region}::{e['name']}::{e['year']}") or {}).get("_cache_version") != CACHE_SCHEMA_VERSION
+            for e in entries
         )
         if needs_network:
             try:
