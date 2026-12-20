@@ -2,21 +2,21 @@
 """
 Letterboxd Watchlist -> Native Streaming Platform Sorter (via TMDB / JustWatch API)
 
-Reads a Letterboxd watchlist CSV export, looks up each film (or TV miniseries/series)
-on TMDB, fetches region-specific Watch Providers (powered by JustWatch), filters out
+Accepts either a Letterboxd username (fetches their public watchlist directly) or an
+exported Letterboxd watchlist CSV, looks up each film (or TV miniseries/series) on TMDB
+to get genres and region-specific Watch Providers (powered by JustWatch), filters out
 paid third-party add-on channels (e.g., Amazon Channels, Apple TV Channels, Roku
 Premium Channels), and compiles a formatted Excel workbook (.xlsx) sorted by native
 streaming platform.
 
 Usage:
     pip install requests openpyxl
-    # PowerShell:
+    # PowerShell (by Letterboxd username — public watchlists):
     $env:TMDB_TOKEN = "your_tmdb_read_access_token"
-    python letterboxd_streaming_sorter.py watchlist.csv
+    python letterboxd_streaming_sorter.py alita_99 --platform-tabs
 
-    # Bash / WSL:
-    export TMDB_TOKEN="your_tmdb_read_access_token"
-    python3 letterboxd_streaming_sorter.py watchlist.csv --region US --output streaming_watchlist.xlsx
+    # Or using an exported watchlist CSV:
+    python letterboxd_streaming_sorter.py watchlist.csv --region US --output streaming_watchlist.xlsx
 
 You can also pass --api-key (TMDB v3 API key) or --token (TMDB v4 Read Access Token).
 Get a free token at: https://www.themoviedb.org/settings/api
@@ -40,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -54,14 +55,21 @@ except ImportError as exc:
     ) from exc
 
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
-CACHE_SCHEMA_VERSION = 2
+LETTERBOXD_BASE_URL = "https://letterboxd.com"
+CACHE_SCHEMA_VERSION = 3
 
 # Pre-compiled regexes for hot normalization paths
 _WS_RE = re.compile(r"\s+")
-_ADS_SUFFIX_RE = re.compile(r"\s+(?:standard|basic|essential|premium)?\s*with ads$", re.IGNORECASE)
+_ADS_SUFFIX_RE = re.compile(
+    r"(?:\s+(?:standard|basic|essential|premium)?\s*with ads|\s*\(?(?:ad[- ]?free|with ads)\)?)$",
+    re.IGNORECASE,
+)
 _NON_WORD_RE = re.compile(r"(?:[^\w]|_)+", re.UNICODE)
 _SUBTITLE_SPLIT_RE = re.compile(r":|\s+[-–—]\s+")
 _INVALID_SHEET_RE = re.compile(r"[\\/*?:\[\]]")
+_TITLE_YEAR_RE = re.compile(r"^(.*?)\s+\((\d{4})\)$")
+_LETTERBOXD_URL_RE = re.compile(r"^(?:https?://)?(?:www\.)?letterboxd\.com/([A-Za-z0-9_.-]+)(?:/.*)?$", re.IGNORECASE)
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 _MEDIA_FIELDS = {
     "movie": ("title", "original_title", "release_date"),
@@ -83,6 +91,7 @@ MASTER_COLUMNS: tuple[str, ...] = (
     "Title",
     "Year",
     "Media Type",
+    "Genres",
     "Primary Category",
     "Native Subscription Platforms",
     "Free / Ad-Supported",
@@ -97,17 +106,6 @@ MASTER_COLUMNS: tuple[str, ...] = (
     "JustWatch / TMDB Link",
 )
 
-# Free / library platforms that also receive dedicated worksheet tabs under --platform-tabs.
-# Each entry maps (canonical platform name in free_ads, Excel tab title).
-EXTRA_FREE_PLATFORM_TABS: tuple[tuple[str, str], ...] = (
-    ("Kanopy (Library)", "Kanopy"),
-    ("Tubi", "Tubi"),
-    ("Hoopla (Library)", "Hoopla"),
-    ("Fandango at Home (Free)", "Fandango at Home"),
-    ("Plex", "Plex"),
-    ("YouTube (Free)", "YouTube"),
-)
-
 # ---------------------------------------------------------------------------
 # Provider filtering & normalization rules
 # ---------------------------------------------------------------------------
@@ -119,15 +117,24 @@ ADDON_CHANNEL_PATTERNS: tuple[str, ...] = (
     "amazon channel",
     "amzon channel",  # Observed TMDB typo (e.g. "Outside TV Features Amzon Channel")
     "apple tv channel",
+    "apple tv+ channel",
+    "apple tv plus channel",
     "roku premium channel",
     "youtube channel",
     "youtube primetime",
     "hulu channel",
     "prime video channel",
     "paramount+ channel",
+    "paramount plus channel",
     " on hulu",
     " on amazon",
+    " on prime video",
+    " on apple tv",
     " on roku",
+    " on youtube",
+    " on paramount",
+    " on sling",
+    " on fubo",
     "add-on",
     "addon",
     " via ",
@@ -140,6 +147,7 @@ STANDALONE_CHANNEL_ALLOWLIST: frozenset[str] = frozenset(
         "the roku channel",
         "channel 4",
         "all 4",
+        "channel 5",
         "hallmark movies now",
         "history vault",
         "smithsonian channel",
@@ -150,14 +158,21 @@ STANDALONE_CHANNEL_ALLOWLIST: frozenset[str] = frozenset(
 # Cable / live-TV-bundle / TV-everywhere apps (separated from pure SVOD apps)
 CABLE_LIVE_TV_PROVIDERS: frozenset[str] = frozenset(
     {
+        "fubo",
+        "fubo tv",
         "fubotv",
         "spectrum on demand",
+        "xfinity stream",
         "directv",
         "directv stream",
         "sling tv",
+        "sling tv orange",
+        "sling tv blue",
         "sling tv orange and blue",
         "youtube tv",
         "philo",
+        "frndly tv",
+        "hulu live tv",
         "tnt",
         "tbs",
         "trutv",
@@ -165,6 +180,8 @@ CABLE_LIVE_TV_PROVIDERS: frozenset[str] = frozenset(
         "usa network",
         "fxnow",
         "amc",
+        "bbc america",
+        "sundance tv",
         "nbc",
         "cbs",
         "abc",
@@ -182,20 +199,28 @@ CABLE_LIVE_TV_PROVIDERS: frozenset[str] = frozenset(
         "mtv",
         "vh1",
         "bet",
+        "we tv",
+        "hgtv",
+        "food network",
+        "tlc",
+        "discovery go",
+        "investigation discovery",
         "paramount network",
         "showtime anytime",
         "adult swim",
         "cartoon network",
         "disneynow",
-        "hulu live tv",
     }
 )
 
 # Library services (free with a library card — grouped under Free / Library)
 LIBRARY_FREE_PROVIDERS: frozenset[str] = frozenset({"kanopy", "hoopla"})
 
-# Canonical display names to merge duplicate tiers (ad-tier suffixes are stripped first)
+# Canonical display names to merge duplicate tiers / regional rebrands (ad-tier suffixes are stripped first).
+# Note: Any platform returned by TMDB/JustWatch is automatically included even if not listed here;
+# this map only normalizes spelling/tier variants into a single consistent name.
 PROVIDER_CANONICAL_MAP: dict[str, str] = {
+    # Major global / US SVODs
     "netflix": "Netflix",
     "amazon prime video": "Amazon Prime Video",
     "prime video": "Amazon Prime Video",
@@ -204,9 +229,11 @@ PROVIDER_CANONICAL_MAP: dict[str, str] = {
     "disney plus": "Disney+",
     "disney+": "Disney+",
     "hulu": "Hulu",
+    "apple tv": "Apple TV+",
     "apple tv plus": "Apple TV+",
     "apple tv+": "Apple TV+",
     "peacock": "Peacock",
+    "peacock tv": "Peacock",
     "peacock premium": "Peacock",
     "peacock premium plus": "Peacock",
     "paramount plus": "Paramount+",
@@ -222,32 +249,91 @@ PROVIDER_CANONICAL_MAP: dict[str, str] = {
     "amc plus": "AMC+",
     "amc+": "AMC+",
     "starz": "STARZ",
-    "crunchyroll": "Crunchyroll",
+    "starz play": "STARZ",
+    "starzplay": "STARZ",
+    "discovery plus": "Discovery+",
+    "discovery+": "Discovery+",
+    "espn plus": "ESPN+",
+    "espn+": "ESPN+",
+    "bet plus": "BET+",
+    "bet+": "BET+",
+    "hallmark plus": "Hallmark+",
+    "hallmark+": "Hallmark+",
+    "hallmark movies now": "Hallmark+",
+    # Indie, anime, specialty & documentary SVODs
     "criterion channel": "The Criterion Channel",
     "the criterion channel": "The Criterion Channel",
     "mubi": "MUBI",
     "shudder": "Shudder",
-    "tubi tv": "Tubi",
-    "pluto tv": "Pluto TV",
-    "the roku channel": "The Roku Channel",
-    "plex": "Plex",
-    "fandango at home free": "Fandango at Home (Free)",
-    "vudu free": "Fandango at Home (Free)",
-    "youtube free": "YouTube (Free)",
-    "freevee": "Amazon Freevee",
-    "amazon freevee": "Amazon Freevee",
-    "kanopy": "Kanopy (Library)",
-    "hoopla": "Hoopla (Library)",
+    "fandor": "Fandor",
+    "ifc films unlimited": "IFC Films Unlimited",
+    "sundance now": "Sundance Now",
+    "crunchyroll": "Crunchyroll",
+    "hidive": "HIDIVE",
+    "curiosity stream": "Curiosity Stream",
+    "curiositystream": "Curiosity Stream",
+    "magellan tv": "MagellanTV",
+    "magellantv": "MagellanTV",
+    "britbox": "BritBox",
+    "acorn tv": "Acorn TV",
+    "mhz choice": "MHz Choice",
+    "allblk": "ALLBLK",
+    "pbs": "PBS",
+    "pbs masterpiece": "PBS",
     "viki": "Rakuten Viki",
     "rakuten viki": "Rakuten Viki",
     "iqiyi": "iQIYI",
     "kocowa": "KOCOWA+",
     "kocowa+": "KOCOWA+",
-    "hidive": "HIDIVE",
-    "britbox": "BritBox",
-    "acorn tv": "Acorn TV",
-    "pbs": "PBS",
-    "pbs masterpiece": "PBS",
+    "vix": "ViX",
+    "vix+": "ViX",
+    "vix gratis": "ViX",
+    # Major international SVOD / broadcaster platforms (UK, CA, AU, NZ, EU)
+    "bbc iplayer": "BBC iPlayer",
+    "itvx": "ITVX",
+    "channel 4": "Channel 4",
+    "all 4": "Channel 4",
+    "my5": "My5",
+    "now": "NOW",
+    "now tv": "NOW",
+    "sky go": "Sky Go",
+    "bfi player": "BFI Player",
+    "crave": "Crave",
+    "cbc gem": "CBC Gem",
+    "stan": "Stan",
+    "binge": "BINGE",
+    "foxtel now": "Foxtel Now",
+    "sbs on demand": "SBS On Demand",
+    "abc iview": "ABC iview",
+    "tvnz+": "TVNZ+",
+    "skyshowtime": "SkyShowtime",
+    "canal plus": "Canal+",
+    "canal+": "Canal+",
+    # Free / ad-supported / library services
+    "tubi": "Tubi",
+    "tubi tv": "Tubi",
+    "pluto tv": "Pluto TV",
+    "the roku channel": "The Roku Channel",
+    "plex": "Plex",
+    "plex channel": "Plex",
+    "fandango at home free": "Fandango at Home (Free)",
+    "vudu free": "Fandango at Home (Free)",
+    "youtube free": "YouTube (Free)",
+    "freevee": "Amazon Freevee",
+    "amazon freevee": "Amazon Freevee",
+    "crackle": "Crackle",
+    "xumo": "Xumo Play",
+    "xumo play": "Xumo Play",
+    "samsung tv plus": "Samsung TV Plus",
+    "the cw": "The CW",
+    "cw seed": "The CW",
+    "shout! factory tv": "Shout! Factory TV",
+    "shout factory tv": "Shout! Factory TV",
+    "filmrise": "FilmRise",
+    "fawesome": "Fawesome",
+    "kanopy": "Kanopy (Library)",
+    "hoopla": "Hoopla (Library)",
+    "google play movies": "Google Play Movies & TV",
 }
 
 
@@ -317,6 +403,7 @@ def _empty_result(
         "tmdb_title": "",
         "tmdb_year": None,
         "tmdb_release_date": "",
+        "genres": [],
         "match_score": 0.0,
         "native_subs": [],
         "free_ads": [],
@@ -375,6 +462,8 @@ class TMDBClient:
         self._local = threading.local()
         self._sessions: list[requests.Session] = []
         self._sessions_lock = threading.Lock()
+        self._genre_maps: dict[str, dict[int, str]] = {}
+        self._genre_lock = threading.Lock()
 
     def __enter__(self) -> TMDBClient:
         return self
@@ -406,6 +495,38 @@ class TMDBClient:
     def verify_credentials(self) -> None:
         """Fail fast before processing the full watchlist if TMDB credentials are invalid."""
         self._get("/authentication", max_retries=2)
+
+    def load_genre_maps(self) -> None:
+        """Fetch TMDB genre ID -> name maps for movies and TV (2 lightweight calls total)."""
+        for media_type in ("movie", "tv"):
+            self._ensure_genre_map(media_type)
+
+    def _ensure_genre_map(self, media_type: str) -> dict[int, str]:
+        with self._genre_lock:
+            if media_type not in self._genre_maps:
+                data = self._get(f"/genre/{media_type}/list", max_retries=2)
+                self._genre_maps[media_type] = {
+                    int(g["id"]): str(g["name"])
+                    for g in data.get("genres", [])
+                    if "id" in g and "name" in g
+                }
+            return self._genre_maps[media_type]
+
+    def resolve_genres(self, media_type: str, genre_ids: list[int] | None) -> list[str]:
+        if not genre_ids:
+            return []
+        try:
+            gmap = self._ensure_genre_map(media_type)
+        except TMDBAuthError:
+            raise
+        except Exception:
+            return []
+        names: list[str] = []
+        for gid in genre_ids:
+            name = gmap.get(gid)
+            if name and name not in names:
+                names.append(name)
+        return names
 
     def _get(self, path: str, params: dict[str, Any] | None = None, max_retries: int = 4) -> dict[str, Any]:
         url = f"{TMDB_BASE_URL}{path}"
@@ -648,8 +769,171 @@ def classify_providers(
 
 
 # ---------------------------------------------------------------------------
-# Main processing pipeline
+# Watchlist Ingestion (CSV or public Letterboxd username)
 # ---------------------------------------------------------------------------
+
+
+def _split_display_title_year(display_name: str) -> tuple[str, int | None]:
+    text = display_name.strip()
+    m = _TITLE_YEAR_RE.match(text)
+    if m:
+        year = int(m.group(2))
+        if 1880 <= year <= 2100:
+            return m.group(1).strip(), year
+    return text, None
+
+
+class _LetterboxdWatchlistParser(HTMLParser):
+    """Extract film items and pagination count from a public Letterboxd watchlist page."""
+
+    def __init__(self, username: str):
+        super().__init__()
+        self._page_re = re.compile(rf"/{re.escape(username)}/watchlist/page/(\d+)/$", re.IGNORECASE)
+        self.items: list[tuple[str, int | None, str]] = []
+        self.max_page = 1
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = dict(attrs)
+        if tag == "div" and attr.get("data-component-class") == "LazyPoster":
+            raw_name = (attr.get("data-item-name") or attr.get("data-item-full-display-name") or "").strip()
+            if not raw_name:
+                return
+            name, year = _split_display_title_year(raw_name)
+            uri = ""
+            postered = attr.get("data-postered-identifier")
+            if postered:
+                try:
+                    lid = json.loads(postered).get("lid")
+                    if lid:
+                        uri = f"https://boxd.it/{lid}"
+                except (ValueError, AttributeError):
+                    pass
+            if not uri:
+                link = (attr.get("data-item-link") or "").strip()
+                if link.startswith("/"):
+                    uri = f"{LETTERBOXD_BASE_URL}{link}"
+            self.items.append((name, year, uri))
+        elif tag == "a":
+            href = attr.get("href") or ""
+            m = self._page_re.search(href)
+            if m:
+                self.max_page = max(self.max_page, int(m.group(1)))
+
+
+def _fetch_letterboxd_page(session: requests.Session, url: str, username: str, timeout: int = 20) -> str:
+    backoff = 1.0
+    attempts = 3
+    for attempt in range(attempts):
+        is_last = attempt == attempts - 1
+        try:
+            resp = session.get(url, timeout=timeout)
+        except requests.RequestException as exc:
+            if is_last:
+                raise RuntimeError(f"Network error fetching Letterboxd watchlist ({url}): {exc}") from exc
+            time.sleep(backoff)
+            backoff *= 2
+            continue
+
+        status = resp.status_code
+        if status == 200:
+            return resp.text
+        if status == 404:
+            raise ValueError(
+                f"Letterboxd user '{username}' was not found or their watchlist is private (HTTP 404)."
+            )
+        if status == 403:
+            if resp.headers.get("cf-mitigated") or "just a moment" in resp.text[:500].lower():
+                raise RuntimeError(
+                    "Letterboxd blocked the automated request with a Cloudflare challenge (HTTP 403). "
+                    "Export your watchlist CSV manually from Letterboxd and pass the .csv file instead."
+                )
+            raise ValueError(f"Letterboxd watchlist for '{username}' is private or inaccessible (HTTP 403).")
+        if status in (429, 500, 502, 503, 504) and not is_last:
+            delay = max(_parse_retry_after(resp.headers.get("Retry-After"), backoff), backoff)
+            time.sleep(delay)
+            backoff *= 2
+            continue
+        resp.raise_for_status()
+    raise AssertionError("Unreachable")
+
+
+def fetch_letterboxd_watchlist(username: str, timeout: int = 20) -> list[dict[str, Any]]:
+    """Fetch all films from a user's public Letterboxd watchlist pages."""
+    rows: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, Any]] = set()
+
+    with requests.Session() as session:
+        session.headers["User-Agent"] = "Mozilla/5.0"
+        page = 1
+        max_page = 1
+
+        while page <= max_page:
+            url = (
+                f"{LETTERBOXD_BASE_URL}/{username}/watchlist/"
+                if page == 1
+                else f"{LETTERBOXD_BASE_URL}/{username}/watchlist/page/{page}/"
+            )
+            html_text = _fetch_letterboxd_page(session, url, username, timeout=timeout)
+            parser = _LetterboxdWatchlistParser(username)
+            parser.feed(html_text)
+            max_page = max(max_page, parser.max_page)
+
+            if page == 1 and not parser.items and "watchlist is private" in html_text.lower():
+                raise ValueError(
+                    f"Letterboxd watchlist for '{username}' is private. "
+                    "Make it public or export your watchlist CSV manually."
+                )
+
+            if not parser.items:
+                break
+
+            for name, year, uri in parser.items:
+                dedup_key: tuple[str, Any] = ("uri", uri) if uri else (name.lower(), year)
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                rows.append(
+                    {
+                        "row_index": len(rows),
+                        "date_added": "",
+                        "name": name,
+                        "year": year,
+                        "letterboxd_uri": uri,
+                    }
+                )
+
+            print(
+                f"\rFetching Letterboxd watchlist for '{username}' (page {page}/{max_page})...",
+                end="",
+                flush=True,
+            )
+            page += 1
+
+    print()
+    return rows
+
+
+def resolve_input_source(source: str) -> tuple[str, Path | str]:
+    """
+    Determine whether the CLI source argument is a local CSV path or a Letterboxd username.
+    Returns ("csv", Path) or ("username", normalized_username).
+    """
+    raw = source.strip()
+    url_match = _LETTERBOXD_URL_RE.match(raw)
+    if url_match:
+        return "username", url_match.group(1)
+
+    path = Path(raw)
+    if path.is_file() or raw.lower().endswith(".csv") or os.sep in raw or "/" in raw or "\\" in raw:
+        return "csv", path
+
+    username = raw.lstrip("@")
+    if not _USERNAME_RE.fullmatch(username):
+        raise ValueError(
+            f"Invalid input '{source}'. Provide an existing .csv file path, a Letterboxd username "
+            "(e.g., alita_99), or a Letterboxd watchlist URL."
+        )
+    return "username", username
 
 
 def load_watchlist_csv(csv_path: Path) -> list[dict[str, Any]]:
@@ -702,6 +986,7 @@ def process_entry(
         title_key, _, date_key = _MEDIA_FIELDS[media_type]
         tmdb_id = match["id"]
         release_date = match.get(date_key) or ""
+        genres = client.resolve_genres(media_type, match.get("genre_ids"))
         region_data = client.get_watch_providers(media_type, tmdb_id, region)
         result_payload = {
             "_cache_version": CACHE_SCHEMA_VERSION,
@@ -710,6 +995,7 @@ def process_entry(
             "tmdb_title": match.get(title_key) or "",
             "tmdb_year": extract_tmdb_year(release_date),
             "tmdb_release_date": release_date,
+            "genres": genres,
             "match_score": match.get("_match_score", 0.0),
             **classify_providers(region_data, release_date, entry["year"]),
         }
@@ -735,6 +1021,7 @@ def _master_row_values(item: dict[str, Any], *, escape_excel: bool = False) -> l
         fmt(item["name"]),
         item["year"] if item["year"] is not None else "",
         item["media_type"],
+        ", ".join(item.get("genres", [])),
         item["primary_category"],
         ", ".join(item["native_subs"]),
         ", ".join(item["free_ads"]),
@@ -842,26 +1129,26 @@ def build_excel_workbook(
         ws.auto_filter.ref = f"A1:{get_column_letter(col_count)}{ws.max_row}"
         auto_fit_columns(ws, max_widths)
 
-    def write_platform_tab(
-        used_names: set[str], tab_title: str, platform_key: str, items: list[dict[str, Any]]
-    ) -> None:
-        ws_p = wb.create_sheet(_unique_sheet_name(tab_title, used_names))
-        cols = ["Title", "Year", "Media Type", "Also On", "Date Added", "Letterboxd Link"]
+    def write_platform_tab(used_names: set[str], platform_name: str, items: list[dict[str, Any]]) -> None:
+        ws_p = wb.create_sheet(_unique_sheet_name(platform_name, used_names))
+        cols = ["Title", "Year", "Media Type", "Genres", "Also On", "Date Added", "Letterboxd Link"]
         ws_p.append(cols)
         style_header_row(ws_p, 1, len(cols))
+        link_col = cols.index("Letterboxd Link") + 1
         for item in sorted(items, key=lambda x: (x["name"].lower(), x["year"] or 0)):
             ws_p.append(
                 [
                     _safe_excel_text(item["name"]),
                     item["year"] if item["year"] is not None else "",
                     item["media_type"],
-                    _other_streaming_platforms(item, platform_key),
+                    ", ".join(item.get("genres", [])),
+                    _other_streaming_platforms(item, platform_name),
                     item["date_added"],
                     item["letterboxd_uri"],
                 ]
             )
-            style_data_row(ws_p, ws_p.max_row, len(cols), link_cols=(6,))
-        finalize_table_sheet(ws_p, len(cols), {1: 42, 4: 30, 6: 28})
+            style_data_row(ws_p, ws_p.max_row, len(cols), link_cols=(link_col,))
+        finalize_table_sheet(ws_p, len(cols), {1: 42, 4: 28, 5: 30, 7: 28})
 
     # Compute platform groupings
     native_by_platform: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -964,12 +1251,17 @@ def build_excel_workbook(
         "Title",
         "Year",
         "Media Type",
+        "Genres",
         "Also Available On",
         "Letterboxd Link",
         "JustWatch / TMDB Link",
     ]
     ws_plat.append(plat_cols)
     style_header_row(ws_plat, 1, len(plat_cols))
+    plat_link_cols = (
+        plat_cols.index("Letterboxd Link") + 1,
+        plat_cols.index("JustWatch / TMDB Link") + 1,
+    )
 
     def write_platform_rows(platform_label: str, tier_label: str, items: list[dict[str, Any]]) -> None:
         tier_fill = cat_fills.get(tier_label)
@@ -982,6 +1274,7 @@ def build_excel_workbook(
                     _safe_excel_text(item["name"]),
                     item["year"] if item["year"] is not None else "",
                     item["media_type"],
+                    ", ".join(item.get("genres", [])),
                     _other_streaming_platforms(item, platform_label),
                     item["letterboxd_uri"],
                     item["justwatch_link"],
@@ -993,7 +1286,7 @@ def build_excel_workbook(
                 len(plat_cols),
                 bold_cols=(1,),
                 fill_overrides=overrides,
-                link_cols=(7, 8),
+                link_cols=plat_link_cols,
             )
 
     for plat in sorted_native_platforms:
@@ -1004,7 +1297,7 @@ def build_excel_workbook(
         if fallback_buckets.get(cat):
             write_platform_rows(f"— {cat} —", cat, fallback_buckets[cat])
 
-    finalize_table_sheet(ws_plat, len(plat_cols), {1: 28, 2: 24, 3: 44, 4: 10, 5: 14, 6: 32, 7: 26, 8: 32})
+    finalize_table_sheet(ws_plat, len(plat_cols), {1: 28, 2: 24, 3: 44, 4: 10, 5: 14, 6: 28, 7: 32, 8: 26, 9: 32})
 
     # -----------------------------------------------------------------------
     # Sheet 3: All Films (Master 1-Row-Per-Film Table)
@@ -1012,6 +1305,11 @@ def build_excel_workbook(
     ws_all = wb.create_sheet("All Films (Master)")
     ws_all.append(list(MASTER_COLUMNS))
     style_header_row(ws_all, 1, len(MASTER_COLUMNS))
+    cat_col = MASTER_COLUMNS.index("Primary Category") + 1
+    master_link_cols = (
+        MASTER_COLUMNS.index("Letterboxd URI") + 1,
+        MASTER_COLUMNS.index("JustWatch / TMDB Link") + 1,
+    )
 
     cat_rank = {c: i for i, c in enumerate(ORDERED_CATEGORIES)}
     sorted_master = sorted(
@@ -1030,31 +1328,32 @@ def build_excel_workbook(
             ws_all,
             ws_all.max_row,
             len(MASTER_COLUMNS),
-            bold_cols=(4,) if cat_fill else (),
-            fill_overrides={4: cat_fill} if cat_fill else None,
-            link_cols=(14, 15),
+            bold_cols=(cat_col,) if cat_fill else (),
+            fill_overrides={cat_col: cat_fill} if cat_fill else None,
+            link_cols=master_link_cols,
         )
 
     finalize_table_sheet(
-        ws_all, len(MASTER_COLUMNS), {1: 42, 4: 24, 5: 34, 6: 26, 7: 22, 9: 34, 10: 36, 14: 26, 15: 32}
+        ws_all, len(MASTER_COLUMNS), {1: 42, 4: 28, 5: 24, 6: 34, 7: 26, 8: 22, 10: 34, 11: 36, 15: 26, 16: 32}
     )
 
     # -----------------------------------------------------------------------
-    # Optional: Separate worksheet tab per native platform + selected free tabs
+    # Optional: Separate worksheet tab per streaming platform (most titles first)
     # -----------------------------------------------------------------------
     if include_platform_tabs:
         used_names = {ws.title.lower() for ws in wb.worksheets}
-        for plat in sorted_native_platforms:
-            write_platform_tab(used_names, plat, plat, native_by_platform[plat])
+        all_platforms: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
+        for group in (native_by_platform, free_by_platform):
+            for plat, items in group.items():
+                for item in items:
+                    all_platforms[plat][item["row_index"]] = item
 
-        extra_tabs = [
-            (plat_key, tab_title, free_by_platform[plat_key])
-            for plat_key, tab_title in EXTRA_FREE_PLATFORM_TABS
-            if free_by_platform.get(plat_key)
-        ]
-        extra_tabs.sort(key=lambda t: (-len(t[2]), t[1].lower()))
-        for plat_key, tab_title, items in extra_tabs:
-            write_platform_tab(used_names, tab_title, plat_key, items)
+        sorted_all_platforms = sorted(
+            all_platforms.items(),
+            key=lambda kv: (-len(kv[1]), kv[0].lower()),
+        )
+        for plat, items_by_idx in sorted_all_platforms:
+            write_platform_tab(used_names, plat, list(items_by_idx.values()))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
@@ -1076,7 +1375,33 @@ def export_csv(results: list[dict[str, Any]], csv_output_path: Path) -> None:
             writer.writerow(_master_row_values(r))
 
 
+def _load_dotenv() -> None:
+    """Load key=value pairs from a local .env file (without overriding existing env vars)."""
+    candidates = [Path.cwd() / ".env", Path(__file__).resolve().parent / ".env"]
+    seen: set[Path] = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            for raw_line in resolved.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = val
+        except OSError:
+            pass
+
+
 def main() -> int:
+    _load_dotenv()
     # Avoid UnicodeEncodeError when printing non-CP1252 titles on Windows terminals
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1086,9 +1411,15 @@ def main() -> int:
                 pass
 
     parser = argparse.ArgumentParser(
-        description="Sort a Letterboxd watchlist CSV by native streaming platforms using TMDB (JustWatch data)."
+        description=(
+            "Sort a Letterboxd watchlist (by username or exported CSV) by native streaming "
+            "platforms using TMDB (JustWatch data)."
+        )
     )
-    parser.add_argument("csv_file", type=Path, help="Path to your exported Letterboxd watchlist CSV.")
+    parser.add_argument(
+        "source",
+        help="Letterboxd username (e.g., alita_99), watchlist URL, or path to an exported watchlist CSV.",
+    )
     parser.add_argument(
         "--region",
         default="US",
@@ -1110,8 +1441,8 @@ def main() -> int:
         "--platform-tabs",
         action="store_true",
         help=(
-            "Also create an individual worksheet tab for each native streaming platform "
-            "plus Kanopy, Tubi, Hoopla, Fandango at Home, Plex, and YouTube."
+            "Also create an individual worksheet tab for each streaming platform "
+            "(native & free/library), ordered from most to fewest available titles."
         ),
     )
     parser.add_argument(
@@ -1152,17 +1483,29 @@ def main() -> int:
         )
         return 1
 
-    if not args.csv_file.exists():
-        print(f"Error: CSV file not found: {args.csv_file}", file=sys.stderr)
-        return 1
-
     try:
-        entries = load_watchlist_csv(args.csv_file)
-    except ValueError as exc:
+        source_kind, source_val = resolve_input_source(args.source)
+        if source_kind == "csv":
+            csv_path = source_val
+            assert isinstance(csv_path, Path)
+            if not csv_path.exists():
+                print(f"Error: CSV file not found: {csv_path}", file=sys.stderr)
+                return 1
+            entries = load_watchlist_csv(csv_path)
+            source_label = csv_path.name
+        else:
+            username = str(source_val)
+            entries = fetch_letterboxd_watchlist(username)
+            source_label = f"Letterboxd user '{username}'"
+    except (ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    print(f"Loaded {len(entries)} titles from {args.csv_file.name} (Region: {region})")
+    if not entries:
+        print(f"No titles found in {source_label}.", file=sys.stderr)
+        return 1
+
+    print(f"Loaded {len(entries)} titles from {source_label} (Region: {region})")
 
     cache: dict[str, Any] = {}
     if args.cache.exists():
@@ -1196,6 +1539,7 @@ def main() -> int:
         with TMDBClient(token=args.token, api_key=args.api_key) as client:
             try:
                 client.verify_credentials()
+                client.load_genre_maps()
             except TMDBAuthError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 1
