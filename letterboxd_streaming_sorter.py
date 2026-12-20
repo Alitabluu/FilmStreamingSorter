@@ -39,6 +39,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,58 @@ except ImportError as exc:
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
 CACHE_SCHEMA_VERSION = 2
 
+# Pre-compiled regexes for hot normalization paths
+_WS_RE = re.compile(r"\s+")
+_ADS_SUFFIX_RE = re.compile(r"\s+(?:standard|basic|essential|premium)?\s*with ads$", re.IGNORECASE)
+_NON_WORD_RE = re.compile(r"(?:[^\w]|_)+", re.UNICODE)
+_SUBTITLE_SPLIT_RE = re.compile(r":|\s+[-–—]\s+")
+_INVALID_SHEET_RE = re.compile(r"[\\/*?:\[\]]")
+
+_MEDIA_FIELDS = {
+    "movie": ("title", "original_title", "release_date"),
+    "tv": ("name", "original_name", "first_air_date"),
+}
+
+ORDERED_CATEGORIES: tuple[str, ...] = (
+    "Native Subscription",
+    "Free / Ad-Supported",
+    "Cable / Live TV Only",
+    "Rent / Buy Only",
+    "Upcoming / Unreleased",
+    "Unavailable / Not Listed",
+    "Not Found on TMDB",
+    "Lookup Error",
+)
+
+MASTER_COLUMNS: tuple[str, ...] = (
+    "Title",
+    "Year",
+    "Media Type",
+    "Primary Category",
+    "Native Subscription Platforms",
+    "Free / Ad-Supported",
+    "Cable / Live TV",
+    "Rent / Buy Available",
+    "Excluded Add-On Channels",
+    "TMDB Matched Title",
+    "TMDB Year",
+    "Match Score",
+    "Date Added",
+    "Letterboxd URI",
+    "JustWatch / TMDB Link",
+)
+
+# Free / library platforms that also receive dedicated worksheet tabs under --platform-tabs.
+# Each entry maps (canonical platform name in free_ads, Excel tab title).
+EXTRA_FREE_PLATFORM_TABS: tuple[tuple[str, str], ...] = (
+    ("Kanopy (Library)", "Kanopy"),
+    ("Tubi", "Tubi"),
+    ("Hoopla (Library)", "Hoopla"),
+    ("Fandango at Home (Free)", "Fandango at Home"),
+    ("Plex", "Plex"),
+    ("YouTube (Free)", "YouTube"),
+)
+
 # ---------------------------------------------------------------------------
 # Provider filtering & normalization rules
 # ---------------------------------------------------------------------------
@@ -62,8 +115,9 @@ CACHE_SCHEMA_VERSION = 2
 # Substrings that identify paid add-on channels hosted inside another app.
 # Standalone native services whose names happen to include "Channel" are
 # protected by STANDALONE_CHANNEL_ALLOWLIST below.
-ADDON_CHANNEL_PATTERNS = (
+ADDON_CHANNEL_PATTERNS: tuple[str, ...] = (
     "amazon channel",
+    "amzon channel",  # Observed TMDB typo (e.g. "Outside TV Features Amzon Channel")
     "apple tv channel",
     "roku premium channel",
     "youtube channel",
@@ -79,76 +133,74 @@ ADDON_CHANNEL_PATTERNS = (
     " via ",
 )
 
-STANDALONE_CHANNEL_ALLOWLIST = {
-    "the criterion channel",
-    "criterion channel",
-    "the roku channel",
-    "channel 4",
-    "all 4",
-    "hallmark movies now",
-    "history vault",
-    "smithsonian channel",
-    "national geographic",
-}
+STANDALONE_CHANNEL_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "the criterion channel",
+        "criterion channel",
+        "the roku channel",
+        "channel 4",
+        "all 4",
+        "hallmark movies now",
+        "history vault",
+        "smithsonian channel",
+        "national geographic",
+    }
+)
 
 # Cable / live-TV-bundle / TV-everywhere apps (separated from pure SVOD apps)
-CABLE_LIVE_TV_PROVIDERS = {
-    "fubotv",
-    "spectrum on demand",
-    "directv",
-    "directv stream",
-    "sling tv",
-    "sling tv orange and blue",
-    "youtube tv",
-    "philo",
-    "tnt",
-    "tbs",
-    "trutv",
-    "usa network",
-    "fxnow",
-    "amc",
-    "nbc",
-    "cbs",
-    "abc",
-    "fox",
-    "syfy",
-    "bravo",
-    "e!",
-    "oxygen",
-    "tcm",
-    "freeform",
-    "lifetime",
-    "a&e",
-    "history",
-    "comedy central",
-    "mtv",
-    "vh1",
-    "bet",
-    "paramount network",
-    "showtime anytime",
-    "adult swim",
-    "cartoon network",
-    "disneynow",
-    "hulu live tv",
-}
+CABLE_LIVE_TV_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "fubotv",
+        "spectrum on demand",
+        "directv",
+        "directv stream",
+        "sling tv",
+        "sling tv orange and blue",
+        "youtube tv",
+        "philo",
+        "tnt",
+        "tbs",
+        "trutv",
+        "tru tv",
+        "usa network",
+        "fxnow",
+        "amc",
+        "nbc",
+        "cbs",
+        "abc",
+        "fox",
+        "syfy",
+        "bravo",
+        "e!",
+        "oxygen",
+        "tcm",
+        "freeform",
+        "lifetime",
+        "a&e",
+        "history",
+        "comedy central",
+        "mtv",
+        "vh1",
+        "bet",
+        "paramount network",
+        "showtime anytime",
+        "adult swim",
+        "cartoon network",
+        "disneynow",
+        "hulu live tv",
+    }
+)
 
 # Library services (free with a library card — grouped under Free / Library)
-LIBRARY_FREE_PROVIDERS = {
-    "kanopy",
-    "hoopla",
-}
+LIBRARY_FREE_PROVIDERS: frozenset[str] = frozenset({"kanopy", "hoopla"})
 
-# Canonical display names to merge duplicate tiers (e.g., ad-supported vs ad-free)
-PROVIDER_CANONICAL_MAP = {
+# Canonical display names to merge duplicate tiers (ad-tier suffixes are stripped first)
+PROVIDER_CANONICAL_MAP: dict[str, str] = {
     "netflix": "Netflix",
-    "netflix standard with ads": "Netflix",
-    "netflix basic with ads": "Netflix",
     "amazon prime video": "Amazon Prime Video",
-    "amazon prime video with ads": "Amazon Prime Video",
     "prime video": "Amazon Prime Video",
     "max": "HBO Max",
     "hbo max": "HBO Max",
-    "hbo max standard with ads": "HBO Max",
     "disney plus": "Disney+",
     "disney+": "Disney+",
     "hulu": "Hulu",
@@ -163,10 +215,8 @@ PROVIDER_CANONICAL_MAP = {
     "paramount+ essential": "Paramount+",
     "paramount plus premium": "Paramount+",
     "paramount+ premium": "Paramount+",
-    "paramount plus basic with ads": "Paramount+",
-    "paramount+ basic with ads": "Paramount+",
-    "paramount+ with showtime": "Paramount+",
     "paramount plus with showtime": "Paramount+",
+    "paramount+ with showtime": "Paramount+",
     "mgm plus": "MGM+",
     "mgm+": "MGM+",
     "amc plus": "AMC+",
@@ -203,7 +253,7 @@ PROVIDER_CANONICAL_MAP = {
 
 def is_addon_channel(provider_name: str) -> bool:
     """Return True if a TMDB provider name represents a paid third-party channel add-on."""
-    low = re.sub(r"\s+", " ", provider_name.strip()).lower()
+    low = _WS_RE.sub(" ", provider_name.strip()).lower()
     if low in STANDALONE_CHANNEL_ALLOWLIST:
         return False
     return any(pat in low for pat in ADDON_CHANNEL_PATTERNS)
@@ -211,26 +261,18 @@ def is_addon_channel(provider_name: str) -> bool:
 
 def normalize_provider_name(provider_name: str) -> str:
     """Merge ad-tier / premium-tier duplicates into a single clean platform name."""
-    cleaned = re.sub(r"\s+", " ", provider_name.strip())
-    low = cleaned.lower()
-    if low in PROVIDER_CANONICAL_MAP:
-        return PROVIDER_CANONICAL_MAP[low]
-    # Strip trailing tier qualifiers like "Standard with Ads" or "with Ads"
-    stripped = re.sub(
-        r"\s+(standard|basic|essential|premium)?\s*with ads$", "", cleaned, flags=re.IGNORECASE
-    ).strip()
-    if stripped.lower() in PROVIDER_CANONICAL_MAP:
-        return PROVIDER_CANONICAL_MAP[stripped.lower()]
-    return stripped
+    cleaned = _WS_RE.sub(" ", provider_name.strip())
+    stripped = _ADS_SUFFIX_RE.sub("", cleaned).strip()
+    return PROVIDER_CANONICAL_MAP.get(stripped.lower(), stripped)
 
 
+@lru_cache(maxsize=4096)
 def normalize_title(title: str) -> str:
     """Normalize Unicode, punctuation, and case for robust title matching."""
     nfkd = unicodedata.normalize("NFKD", title or "")
     stripped = "".join(c for c in nfkd if not unicodedata.combining(c))
     stripped = unicodedata.normalize("NFC", stripped).lower()
-    stripped = re.sub(r"(?:[^\w]|_)+", " ", stripped, flags=re.UNICODE).strip()
-    return stripped
+    return _NON_WORD_RE.sub(" ", stripped).strip()
 
 
 def parse_year(val: Any) -> int | None:
@@ -252,6 +294,49 @@ def extract_tmdb_year(date_str: str | None) -> int | None:
         return int(date_str[:4])
     except ValueError:
         return None
+
+
+def _is_upcoming(release_date: str | None, csv_year: int | None) -> bool:
+    today = dt.date.today()
+    if csv_year is not None and csv_year > today.year:
+        return True
+    if release_date:
+        try:
+            return dt.date.fromisoformat(release_date) > today
+        except ValueError:
+            pass
+    return False
+
+
+def _empty_result(
+    primary_category: str, media_type: str = "Unknown", *, versioned: bool = False
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "media_type": media_type,
+        "tmdb_id": None,
+        "tmdb_title": "",
+        "tmdb_year": None,
+        "tmdb_release_date": "",
+        "match_score": 0.0,
+        "native_subs": [],
+        "free_ads": [],
+        "cable_live": [],
+        "excluded_addons": [],
+        "has_rent_buy": False,
+        "primary_category": primary_category,
+        "justwatch_link": "",
+    }
+    if versioned:
+        payload["_cache_version"] = CACHE_SCHEMA_VERSION
+    return payload
+
+
+def _cache_key(region: str, entry: dict[str, Any]) -> str:
+    return f"{region.upper()}::{entry['name']}::{entry['year']}"
+
+
+def _is_valid_cache_hit(cached: Any) -> bool:
+    return isinstance(cached, dict) and cached.get("_cache_version") == CACHE_SCHEMA_VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -291,13 +376,19 @@ class TMDBClient:
         self._sessions: list[requests.Session] = []
         self._sessions_lock = threading.Lock()
 
+    def __enter__(self) -> TMDBClient:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
     def _get_session(self) -> requests.Session:
         sess = getattr(self._local, "session", None)
         if sess is None:
             sess = requests.Session()
-            sess.headers.update({"Accept": "application/json"})
+            sess.headers["Accept"] = "application/json"
             if self.token:
-                sess.headers.update({"Authorization": f"Bearer {self.token}"})
+                sess.headers["Authorization"] = f"Bearer {self.token}"
             self._local.session = sess
             with self._sessions_lock:
                 self._sessions.append(sess)
@@ -323,39 +414,42 @@ class TMDBClient:
             query["api_key"] = self.api_key
 
         session = self._get_session()
+        attempts = max(1, max_retries)
         backoff = 1.0
-        last_exc: Exception | None = None
-        for attempt in range(max_retries):
+
+        for attempt in range(attempts):
+            is_last = attempt == attempts - 1
             try:
                 resp = session.get(url, params=query, timeout=self.timeout)
             except requests.RequestException as exc:
-                last_exc = exc
-                if attempt < max_retries - 1:
-                    time.sleep(backoff)
-                    backoff = min(backoff * 2, 10.0)
-                    continue
-                raise RuntimeError(f"Network error on TMDB request {path}: {exc}") from exc
+                if is_last:
+                    raise RuntimeError(f"Network error on TMDB request {path}: {exc}") from exc
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 10.0)
+                continue
 
-            if resp.status_code == 200:
+            status = resp.status_code
+            if status == 200:
                 return resp.json()
-            if resp.status_code == 401:
+            if status == 401:
                 raise TMDBAuthError(
                     "TMDB rejected your credentials (HTTP 401 Unauthorized). "
                     "Verify your TMDB_TOKEN (v4 Read Access Token) or TMDB_API_KEY (v3 API Key)."
                 )
-            if resp.status_code == 429:
-                if attempt < max_retries - 1:
-                    retry_after = _parse_retry_after(resp.headers.get("Retry-After"), backoff)
-                    time.sleep(max(retry_after, backoff))
-                    backoff = min(backoff * 2, 10.0)
-                    continue
-                raise RuntimeError(f"TMDB rate limit exceeded (HTTP 429) after {max_retries} attempts: {path}")
-            if resp.status_code in (500, 502, 503, 504) and attempt < max_retries - 1:
+            if status == 429:
+                if is_last:
+                    raise RuntimeError(f"TMDB rate limit exceeded (HTTP 429) after {attempts} attempts: {path}")
+                delay = max(_parse_retry_after(resp.headers.get("Retry-After"), backoff), backoff)
+                time.sleep(delay)
+                backoff = min(backoff * 2, 10.0)
+                continue
+            if status in (500, 502, 503, 504) and not is_last:
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 10.0)
                 continue
             resp.raise_for_status()
-        raise RuntimeError(f"Failed TMDB request after {max_retries} retries: {path}") from last_exc
+
+        raise AssertionError("Unreachable")
 
     @staticmethod
     def _has_strong_exact_match(
@@ -363,90 +457,64 @@ class TMDBClient:
     ) -> bool:
         if not norm_query:
             return False
-        title_key = "title" if media_type == "movie" else "name"
-        orig_key = "original_title" if media_type == "movie" else "original_name"
-        date_key = "release_date" if media_type == "movie" else "first_air_date"
+        title_key, orig_key, date_key = _MEDIA_FIELDS[media_type]
         for r in results:
-            title_matches = (
-                normalize_title(r.get(title_key, "")) == norm_query
-                or normalize_title(r.get(orig_key, "")) == norm_query
-            )
-            if not title_matches:
+            if (
+                normalize_title(r.get(title_key, "")) != norm_query
+                and normalize_title(r.get(orig_key, "")) != norm_query
+            ):
                 continue
             cand_year = extract_tmdb_year(r.get(date_key))
-            votes = int(r.get("vote_count") or 0)
-            pop = float(r.get("popularity") or 0.0)
-            if cand_year is not None and abs(cand_year - year) <= 1 and (votes >= 50 or pop >= 10.0):
-                return True
+            if cand_year is not None and abs(cand_year - year) <= 1:
+                if int(r.get("vote_count") or 0) >= 50 or float(r.get("popularity") or 0.0) >= 10.0:
+                    return True
         return False
+
+    def _search_media(
+        self, title: str, year: int | None, media_type: str
+    ) -> list[tuple[float, str, dict[str, Any]]]:
+        endpoint = "/search/movie" if media_type == "movie" else "/search/tv"
+        year_param = "year" if media_type == "movie" else "first_air_date_year"
+        norm_q = normalize_title(title)
+
+        results: list[dict[str, Any]] = []
+        if year is not None:
+            data = self._get(endpoint, {"query": title, year_param: year, "include_adult": "false"})
+            results.extend(data.get("results", []))
+
+        # Also query without a year filter when results are empty or lack a well-established
+        # exact match within +/-1 year (handles festival-vs-theatrical year gaps, 0-vote stubs,
+        # and subtitle variants like "Wake Up Dead Man: A Knives Out Mystery").
+        if not results or (year is not None and not self._has_strong_exact_match(results, norm_q, year, media_type)):
+            data = self._get(endpoint, {"query": title, "include_adult": "false"})
+            seen_ids = {r["id"] for r in results}
+            results.extend(r for r in data.get("results", []) if r["id"] not in seen_ids)
+
+        return [(self._score_candidate(title, year, r, media_type), media_type, r) for r in results]
 
     def search_best_match(self, title: str, year: int | None) -> dict[str, Any] | None:
         """
         Search TMDB movies first, then fall back to TV series (for miniseries,
         K-dramas, anime series, or shorts tracked on Letterboxd).
         """
-        candidates: list[tuple[float, dict[str, Any]]] = []
-        norm_q = normalize_title(title)
+        candidates = self._search_media(title, year, "movie")
+        if candidates:
+            best_score, _, best_item = max(candidates, key=lambda c: c[0])
+            best_votes = int(best_item.get("vote_count") or 0)
+        else:
+            best_score, best_votes = 0.0, 0
 
-        # 1. Search movies (with year first if available, then without year if sparse/unmatched)
-        movie_results: list[dict[str, Any]] = []
-        if year is not None:
-            data = self._get("/search/movie", {"query": title, "year": year, "include_adult": "false"})
-            movie_results.extend(data.get("results", []))
-        if not movie_results:
-            data = self._get("/search/movie", {"query": title, "include_adult": "false"})
-            movie_results.extend(data.get("results", []))
-        elif year is not None:
-            # Also check unfiltered search if the year-filtered query didn't return a
-            # well-established exact match within +/- 1 year (Letterboxd often uses festival
-            # premiere year vs. TMDB theatrical year, and obscure 0-vote stubs can otherwise
-            # mask mainstream releases or subtitle variants like "Wake Up Dead Man: ...").
-            if not self._has_strong_exact_match(movie_results, norm_q, year, media_type="movie"):
-                data = self._get("/search/movie", {"query": title, "include_adult": "false"})
-                seen_ids = {r["id"] for r in movie_results}
-                for r in data.get("results", []):
-                    if r["id"] not in seen_ids:
-                        movie_results.append(r)
-
-        for r in movie_results:
-            score = self._score_candidate(title, year, r, media_type="movie")
-            candidates.append((score, {**r, "_media_type": "movie"}))
-
-        best_movie_score = max((s for s, _ in candidates), default=0.0)
-        best_movie_votes = max((int(item.get("vote_count") or 0) for _, item in candidates), default=0)
-
-        # 2. Search TV if movie match isn't strong/well-established (catches K-dramas, miniseries, anime)
-        if best_movie_score < 0.98 or best_movie_votes < 20:
-            tv_results: list[dict[str, Any]] = []
-            if year is not None:
-                data = self._get(
-                    "/search/tv", {"query": title, "first_air_date_year": year, "include_adult": "false"}
-                )
-                tv_results.extend(data.get("results", []))
-            if not tv_results:
-                data = self._get("/search/tv", {"query": title, "include_adult": "false"})
-                tv_results.extend(data.get("results", []))
-            elif year is not None:
-                if not self._has_strong_exact_match(tv_results, norm_q, year, media_type="tv"):
-                    data = self._get("/search/tv", {"query": title, "include_adult": "false"})
-                    seen_ids = {r["id"] for r in tv_results}
-                    for r in data.get("results", []):
-                        if r["id"] not in seen_ids:
-                            tv_results.append(r)
-            for r in tv_results:
-                score = self._score_candidate(title, year, r, media_type="tv")
-                candidates.append((score, {**r, "_media_type": "tv"}))
+        if best_score < 0.98 or best_votes < 20:
+            candidates.extend(self._search_media(title, year, "tv"))
 
         if not candidates:
             return None
 
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        top_score, top_item = candidates[0]
+        top_score, top_media_type, top_item = max(candidates, key=lambda c: c[0])
         if top_score < 0.45:
             return None
 
-        top_item["_match_score"] = round(top_score, 3)
-        return top_item
+        return {**top_item, "_media_type": top_media_type, "_match_score": round(top_score, 3)}
 
     @staticmethod
     def _title_similarity(query_title: str, cand_title: str) -> float:
@@ -461,45 +529,36 @@ class TMDBClient:
 
         # Handle subtitle differences without splitting hyphenated words (e.g. "Kick-Ass"):
         # Letterboxd "Wake Up Dead Man" vs. TMDB "Wake Up Dead Man: A Knives Out Mystery".
-        cand_prefix = re.split(r":|\s+[-–—]\s+", cand_title, maxsplit=1)[0]
+        cand_prefix = _SUBTITLE_SPLIT_RE.split(cand_title, maxsplit=1)[0]
         if cand_prefix != cand_title and normalize_title(cand_prefix) == norm_q:
             sim = max(sim, 0.95)
-        query_prefix = re.split(r":|\s+[-–—]\s+", query_title, maxsplit=1)[0]
+        query_prefix = _SUBTITLE_SPLIT_RE.split(query_title, maxsplit=1)[0]
         if query_prefix != query_title and normalize_title(query_prefix) == norm_c:
             sim = max(sim, 0.92)
 
         return sim
 
     @classmethod
-    def _score_candidate(cls, query_title: str, query_year: int | None, item: dict[str, Any], media_type: str) -> float:
-        cand_title = (item.get("title") if media_type == "movie" else item.get("name")) or ""
-        orig_title = (item.get("original_title") if media_type == "movie" else item.get("original_name")) or ""
+    def _score_candidate(
+        cls, query_title: str, query_year: int | None, item: dict[str, Any], media_type: str
+    ) -> float:
+        title_key, orig_key, date_key = _MEDIA_FIELDS[media_type]
+        cand_title = item.get(title_key) or ""
+        orig_title = item.get(orig_key) or ""
 
-        sim_main = cls._title_similarity(query_title, cand_title)
-        sim_orig = cls._title_similarity(query_title, orig_title)
-        title_sim = max(sim_main, sim_orig)
+        title_sim = cls._title_similarity(query_title, cand_title)
+        if orig_title and orig_title != cand_title:
+            title_sim = max(title_sim, cls._title_similarity(query_title, orig_title))
 
-        date_str = item.get("release_date") if media_type == "movie" else item.get("first_air_date")
-        cand_year = extract_tmdb_year(date_str)
-
-        year_score = 0.0
-        if query_year is not None and cand_year is not None:
-            diff = abs(query_year - cand_year)
-            if diff == 0:
-                year_score = 0.25
-            elif diff == 1:
-                year_score = 0.18  # Festival premiere year vs. theatrical release year
-            elif diff == 2:
-                year_score = 0.0
-            else:
-                year_score = -0.35
-        elif query_year is not None and cand_year is None:
-            # Penalize undated TMDB stubs when the watchlist entry has a known year
-            year_score = -0.15
-        elif query_year is None:
+        cand_year = extract_tmdb_year(item.get(date_key))
+        if query_year is None:
             year_score = 0.05
+        elif cand_year is None:
+            year_score = -0.15  # Penalize undated TMDB stubs when watchlist year is known
+        else:
+            diff = abs(query_year - cand_year)
+            year_score = 0.25 if diff == 0 else 0.18 if diff == 1 else 0.0 if diff == 2 else -0.35
 
-        # Slight preference for movies on exact ties since Letterboxd is film-first
         media_bonus = 0.02 if media_type == "movie" else 0.0
 
         # Log-scaled vote count & popularity so mainstream releases with a 1-year
@@ -512,8 +571,7 @@ class TMDBClient:
         return title_sim * 0.75 + year_score + media_bonus + vote_bonus + pop_bonus
 
     def get_watch_providers(self, media_type: str, tmdb_id: int, region: str) -> dict[str, Any]:
-        endpoint = f"/{media_type}/{tmdb_id}/watch/providers"
-        data = self._get(endpoint)
+        data = self._get(f"/{media_type}/{tmdb_id}/watch/providers")
         return data.get("results", {}).get(region.upper(), {})
 
 
@@ -522,7 +580,9 @@ class TMDBClient:
 # ---------------------------------------------------------------------------
 
 
-def classify_providers(region_data: dict[str, Any], release_date: str | None, csv_year: int | None) -> dict[str, Any]:
+def classify_providers(
+    region_data: dict[str, Any], release_date: str | None, csv_year: int | None
+) -> dict[str, Any]:
     """
     Separate TMDB watch providers into:
       - native_subs: True native SVOD platforms (excluding paid add-on channels & cable TV)
@@ -532,18 +592,6 @@ def classify_providers(region_data: dict[str, Any], release_date: str | None, cs
       - has_rent_buy: Whether digital rent/buy exists
       - primary_category: Highest-priority availability bucket
     """
-    today = dt.date.today()
-    is_upcoming = False
-    if csv_year is not None and csv_year > today.year:
-        is_upcoming = True
-    elif release_date:
-        try:
-            rel = dt.date.fromisoformat(release_date)
-            if rel > today:
-                is_upcoming = True
-        except ValueError:
-            pass
-
     native_subs: list[str] = []
     free_ads: list[str] = []
     cable_live: list[str] = []
@@ -553,40 +601,28 @@ def classify_providers(region_data: dict[str, Any], release_date: str | None, cs
         if name not in target:
             target.append(name)
 
-    # 1. Flatrate (subscription)
-    for p in region_data.get("flatrate", []):
-        raw_name = p.get("provider_name", "").strip()
-        if not raw_name:
-            continue
-        if is_addon_channel(raw_name):
-            _add_unique(excluded_addons, raw_name)
-            continue
-        low = raw_name.lower()
-        norm = normalize_provider_name(raw_name)
-        if low in CABLE_LIVE_TV_PROVIDERS or norm.lower() in CABLE_LIVE_TV_PROVIDERS:
-            _add_unique(cable_live, norm)
-        elif low in LIBRARY_FREE_PROVIDERS:
-            _add_unique(free_ads, norm)
-        else:
-            _add_unique(native_subs, norm)
-
-    # 2. Free & Ad-supported
-    for bucket in ("free", "ads"):
+    for bucket in ("flatrate", "free", "ads"):
         for p in region_data.get(bucket, []):
-            raw_name = p.get("provider_name", "").strip()
+            raw_name = _WS_RE.sub(" ", (p.get("provider_name") or "").strip())
             if not raw_name:
                 continue
             if is_addon_channel(raw_name):
                 _add_unique(excluded_addons, raw_name)
                 continue
             norm = normalize_provider_name(raw_name)
-            _add_unique(free_ads, norm)
+            if bucket == "flatrate":
+                low = raw_name.lower()
+                if low in CABLE_LIVE_TV_PROVIDERS or norm.lower() in CABLE_LIVE_TV_PROVIDERS:
+                    _add_unique(cable_live, norm)
+                elif low in LIBRARY_FREE_PROVIDERS:
+                    _add_unique(free_ads, norm)
+                else:
+                    _add_unique(native_subs, norm)
+            else:
+                _add_unique(free_ads, norm)
 
-    # 3. Rent / Buy
-    rent_buy_providers = region_data.get("rent", []) + region_data.get("buy", [])
-    has_rent_buy = len(rent_buy_providers) > 0
+    has_rent_buy = bool(region_data.get("rent") or region_data.get("buy"))
 
-    # Determine primary bucket
     if native_subs:
         primary_category = "Native Subscription"
     elif free_ads:
@@ -595,7 +631,7 @@ def classify_providers(region_data: dict[str, Any], release_date: str | None, cs
         primary_category = "Cable / Live TV Only"
     elif has_rent_buy:
         primary_category = "Rent / Buy Only"
-    elif is_upcoming:
+    elif _is_upcoming(release_date, csv_year):
         primary_category = "Upcoming / Unreleased"
     else:
         primary_category = "Unavailable / Not Listed"
@@ -650,64 +686,85 @@ def process_entry(
     cache_lock: threading.Lock,
     refresh: bool = False,
 ) -> dict[str, Any]:
-    cache_key = f"{region.upper()}::{entry['name']}::{entry['year']}"
+    key = _cache_key(region, entry)
     if not refresh:
         with cache_lock:
-            cached = cache.get(cache_key)
-        if cached is not None and cached.get("_cache_version") == CACHE_SCHEMA_VERSION:
+            cached = cache.get(key)
+        if _is_valid_cache_hit(cached):
             return {**entry, **cached}
 
     match = client.search_best_match(entry["name"], entry["year"])
     if not match:
-        today = dt.date.today()
-        is_upcoming = entry["year"] is not None and entry["year"] > today.year
+        cat = "Upcoming / Unreleased" if _is_upcoming(None, entry["year"]) else "Not Found on TMDB"
+        result_payload = _empty_result(cat, versioned=True)
+    else:
+        media_type = match["_media_type"]
+        title_key, _, date_key = _MEDIA_FIELDS[media_type]
+        tmdb_id = match["id"]
+        release_date = match.get(date_key) or ""
+        region_data = client.get_watch_providers(media_type, tmdb_id, region)
         result_payload = {
             "_cache_version": CACHE_SCHEMA_VERSION,
-            "media_type": "Unknown",
-            "tmdb_id": None,
-            "tmdb_title": "",
-            "tmdb_year": None,
-            "tmdb_release_date": "",
-            "match_score": 0.0,
-            "native_subs": [],
-            "free_ads": [],
-            "cable_live": [],
-            "excluded_addons": [],
-            "has_rent_buy": False,
-            "primary_category": "Upcoming / Unreleased" if is_upcoming else "Not Found on TMDB",
-            "justwatch_link": "",
+            "media_type": "Movie" if media_type == "movie" else "TV Series",
+            "tmdb_id": tmdb_id,
+            "tmdb_title": match.get(title_key) or "",
+            "tmdb_year": extract_tmdb_year(release_date),
+            "tmdb_release_date": release_date,
+            "match_score": match.get("_match_score", 0.0),
+            **classify_providers(region_data, release_date, entry["year"]),
         }
-        with cache_lock:
-            cache[cache_key] = result_payload
-        return {**entry, **result_payload}
 
-    media_type = match["_media_type"]
-    tmdb_id = match["id"]
-    tmdb_title = match.get("title") if media_type == "movie" else match.get("name", "")
-    release_date = match.get("release_date") if media_type == "movie" else match.get("first_air_date", "")
-    tmdb_year = extract_tmdb_year(release_date)
-
-    region_data = client.get_watch_providers(media_type, tmdb_id, region)
-    classified = classify_providers(region_data, release_date, entry["year"])
-
-    result_payload = {
-        "_cache_version": CACHE_SCHEMA_VERSION,
-        "media_type": "Movie" if media_type == "movie" else "TV Series",
-        "tmdb_id": tmdb_id,
-        "tmdb_title": tmdb_title,
-        "tmdb_year": tmdb_year,
-        "tmdb_release_date": release_date or "",
-        "match_score": match.get("_match_score", 0.0),
-        **classified,
-    }
     with cache_lock:
-        cache[cache_key] = result_payload
+        cache[key] = result_payload
     return {**entry, **result_payload}
 
 
 # ---------------------------------------------------------------------------
-# Excel Workbook Builder
+# Excel Workbook & CSV Export
 # ---------------------------------------------------------------------------
+
+
+def _safe_excel_text(value: str) -> str:
+    """Prevent Excel from interpreting titles starting with '=' as formulas."""
+    return f"'{value}" if value.startswith("=") else value
+
+
+def _master_row_values(item: dict[str, Any], *, escape_excel: bool = False) -> list[Any]:
+    fmt = _safe_excel_text if escape_excel else (lambda s: s)
+    return [
+        fmt(item["name"]),
+        item["year"] if item["year"] is not None else "",
+        item["media_type"],
+        item["primary_category"],
+        ", ".join(item["native_subs"]),
+        ", ".join(item["free_ads"]),
+        ", ".join(item["cable_live"]),
+        "Yes" if item["has_rent_buy"] else "No",
+        ", ".join(item["excluded_addons"]),
+        fmt(item["tmdb_title"]),
+        item["tmdb_year"] if item["tmdb_year"] is not None else "",
+        item["match_score"],
+        item["date_added"],
+        item["letterboxd_uri"],
+        item["justwatch_link"],
+    ]
+
+
+def _other_streaming_platforms(item: dict[str, Any], current_platform: str) -> str:
+    all_plats = dict.fromkeys(item["native_subs"] + item["free_ads"])
+    return ", ".join(p for p in all_plats if p != current_platform)
+
+
+def _unique_sheet_name(label: str, used_names: set[str]) -> str:
+    base = _INVALID_SHEET_RE.sub("", label).strip(" '")[:31].strip(" '") or "Platform"
+    candidate = base
+    suffix_num = 2
+    while candidate.lower() in used_names:
+        suffix = f"_{suffix_num}"
+        candidate = base[: 31 - len(suffix)].rstrip(" '") + suffix
+        suffix_num += 1
+    used_names.add(candidate.lower())
+    return candidate
 
 
 def build_excel_workbook(
@@ -721,7 +778,6 @@ def build_excel_workbook(
     # Palette (slate / navy muted theme)
     header_fill = PatternFill("solid", fgColor="1F3864")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    subhdr_fill = PatternFill("solid", fgColor="D9E1F2")
     subhdr_font = Font(name="Calibri", size=11, bold=True, color="1F3864")
     zebra_fill = PatternFill("solid", fgColor="F7F9FC")
     base_font = Font(name="Calibri", size=10, color="1A1A1A")
@@ -742,7 +798,7 @@ def build_excel_workbook(
     thin_side = Side(style="thin", color="D9D9D9")
     border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-    def style_header_row(ws, row_idx: int, col_count: int) -> None:
+    def style_header_row(ws: Any, row_idx: int, col_count: int) -> None:
         ws.row_dimensions[row_idx].height = 24
         for col in range(1, col_count + 1):
             c = ws.cell(row=row_idx, column=col)
@@ -751,49 +807,86 @@ def build_excel_workbook(
             c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
             c.border = border
 
-    def auto_fit_columns(ws, max_widths: dict[int, int] | None = None) -> None:
-        max_widths = max_widths or {}
+    def auto_fit_columns(ws: Any, max_widths: dict[int, int] | None = None) -> None:
+        caps = max_widths or {}
         for col in ws.columns:
             col_idx = col[0].column
-            col_letter = get_column_letter(col_idx)
-            longest = 0
-            for cell in col:
-                val = str(cell.value or "")
-                longest = max(longest, len(val))
-            cap = max_widths.get(col_idx, 42)
-            ws.column_dimensions[col_letter].width = min(max(longest + 3, 12), cap)
+            longest = max((len(str(cell.value or "")) for cell in col), default=0)
+            ws.column_dimensions[get_column_letter(col_idx)].width = min(max(longest + 3, 12), caps.get(col_idx, 42))
 
-    def _safe_excel_text(value: str) -> str:
-        # Prevent Excel from treating titles starting with '=' as formulas.
-        return f"'{value}" if value.startswith("=") else value
+    def style_data_row(
+        ws: Any,
+        row_idx: int,
+        col_count: int,
+        *,
+        bold_cols: tuple[int, ...] = (),
+        fill_overrides: dict[int, PatternFill] | None = None,
+        link_cols: tuple[int, ...] = (),
+    ) -> None:
+        overrides = fill_overrides or {}
+        for col in range(1, col_count + 1):
+            c = ws.cell(row=row_idx, column=col)
+            c.border = border
+            if col in overrides:
+                c.fill = overrides[col]
+            elif row_idx % 2 == 0:
+                c.fill = zebra_fill
+            if col in link_cols and c.value:
+                c.hyperlink = str(c.value)
+                c.font = link_font
+            else:
+                c.font = bold_font if col in bold_cols else base_font
+
+    def finalize_table_sheet(ws: Any, col_count: int, max_widths: dict[int, int]) -> None:
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(col_count)}{ws.max_row}"
+        auto_fit_columns(ws, max_widths)
+
+    def write_platform_tab(
+        used_names: set[str], tab_title: str, platform_key: str, items: list[dict[str, Any]]
+    ) -> None:
+        ws_p = wb.create_sheet(_unique_sheet_name(tab_title, used_names))
+        cols = ["Title", "Year", "Media Type", "Also On", "Date Added", "Letterboxd Link"]
+        ws_p.append(cols)
+        style_header_row(ws_p, 1, len(cols))
+        for item in sorted(items, key=lambda x: (x["name"].lower(), x["year"] or 0)):
+            ws_p.append(
+                [
+                    _safe_excel_text(item["name"]),
+                    item["year"] if item["year"] is not None else "",
+                    item["media_type"],
+                    _other_streaming_platforms(item, platform_key),
+                    item["date_added"],
+                    item["letterboxd_uri"],
+                ]
+            )
+            style_data_row(ws_p, ws_p.max_row, len(cols), link_cols=(6,))
+        finalize_table_sheet(ws_p, len(cols), {1: 42, 4: 30, 6: 28})
 
     # Compute platform groupings
     native_by_platform: dict[str, list[dict[str, Any]]] = defaultdict(list)
     free_by_platform: dict[str, list[dict[str, Any]]] = defaultdict(list)
     fallback_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    category_counts = Counter()
+    category_counts: Counter[str] = Counter()
 
     for r in results:
         cat = r["primary_category"]
         category_counts[cat] += 1
-        if r["native_subs"]:
-            for plat in r["native_subs"]:
-                native_by_platform[plat].append(r)
-        if r["free_ads"]:
-            for plat in r["free_ads"]:
-                free_by_platform[plat].append(r)
+        for plat in r["native_subs"]:
+            native_by_platform[plat].append(r)
+        for plat in r["free_ads"]:
+            free_by_platform[plat].append(r)
         if not r["native_subs"] and not r["free_ads"]:
             fallback_buckets[cat].append(r)
 
-    sorted_native_platforms = sorted(native_by_platform.keys(), key=lambda p: (-len(native_by_platform[p]), p.lower()))
-    sorted_free_platforms = sorted(free_by_platform.keys(), key=lambda p: (-len(free_by_platform[p]), p.lower()))
+    sorted_native_platforms = sorted(native_by_platform, key=lambda p: (-len(native_by_platform[p]), p.lower()))
+    sorted_free_platforms = sorted(free_by_platform, key=lambda p: (-len(free_by_platform[p]), p.lower()))
 
     # -----------------------------------------------------------------------
     # Sheet 1: Summary
     # -----------------------------------------------------------------------
     ws_sum = wb.active
     ws_sum.title = "Summary"
-    ws_sum.views.sheetView[0].showGridLines = True
 
     ws_sum["A1"] = f"Letterboxd Watchlist — Native Streaming Summary ({region.upper()})"
     ws_sum["A1"].font = Font(name="Calibri", size=14, bold=True, color="1F3864")
@@ -806,24 +899,13 @@ def build_excel_workbook(
     # Overview table
     ws_sum["A4"] = "Availability Breakdown"
     ws_sum["A4"].font = subhdr_font
-    overview_headers = ["Category", "Film Count", "% of Watchlist"]
-    for i, h in enumerate(overview_headers, start=1):
+    for i, h in enumerate(("Category", "Film Count", "% of Watchlist"), start=1):
         ws_sum.cell(row=5, column=i, value=h)
     style_header_row(ws_sum, 5, 3)
 
-    ordered_cats = [
-        "Native Subscription",
-        "Free / Ad-Supported",
-        "Cable / Live TV Only",
-        "Rent / Buy Only",
-        "Upcoming / Unreleased",
-        "Unavailable / Not Listed",
-        "Not Found on TMDB",
-        "Lookup Error",
-    ]
     row_ptr = 6
     total_count = max(len(results), 1)
-    for cat in ordered_cats:
+    for cat in ORDERED_CATEGORIES:
         cnt = category_counts.get(cat, 0)
         if cat == "Lookup Error" and cnt == 0:
             continue
@@ -843,8 +925,7 @@ def build_excel_workbook(
         row=row_ptr, column=1, value="Streaming Platforms (Native Subscriptions & Free / Library)"
     ).font = subhdr_font
     row_ptr += 1
-    plat_headers = ["Platform", "Type", "Available Titles"]
-    for i, h in enumerate(plat_headers, start=1):
+    for i, h in enumerate(("Platform", "Type", "Available Titles"), start=1):
         ws_sum.cell(row=row_ptr, column=i, value=h)
     style_header_row(ws_sum, row_ptr, 3)
     row_ptr += 1
@@ -860,20 +941,21 @@ def build_excel_workbook(
                 c.fill = zebra_fill
         row_ptr += 1
 
-    for idx, plat in enumerate(sorted_free_platforms):
+    free_fill = cat_fills["Free / Ad-Supported"]
+    for plat in sorted_free_platforms:
         ws_sum.cell(row=row_ptr, column=1, value=plat).font = bold_font
         ws_sum.cell(row=row_ptr, column=2, value="Free / Ad-Supported").font = base_font
         ws_sum.cell(row=row_ptr, column=3, value=len(free_by_platform[plat])).font = base_font
         for col in range(1, 4):
             c = ws_sum.cell(row=row_ptr, column=col)
             c.border = border
-            c.fill = cat_fills["Free / Ad-Supported"]
+            c.fill = free_fill
         row_ptr += 1
 
     auto_fit_columns(ws_sum, {1: 42, 2: 24, 3: 18})
 
     # -----------------------------------------------------------------------
-    # Sheet 2: Sorted By Platform
+    # Sheet 2: Sorted by Platform
     # -----------------------------------------------------------------------
     ws_plat = wb.create_sheet("Sorted by Platform")
     plat_cols = [
@@ -888,182 +970,91 @@ def build_excel_workbook(
     ]
     ws_plat.append(plat_cols)
     style_header_row(ws_plat, 1, len(plat_cols))
-    ws_plat.freeze_panes = "A2"
 
     def write_platform_rows(platform_label: str, tier_label: str, items: list[dict[str, Any]]) -> None:
-        sorted_items = sorted(items, key=lambda x: (x["name"].lower(), x["year"] or 0))
-        for item in sorted_items:
-            all_stream_plats = list(dict.fromkeys(item["native_subs"] + item["free_ads"]))
-            others = [p for p in all_stream_plats if p != platform_label]
-            row_vals = [
-                platform_label,
-                tier_label,
-                _safe_excel_text(item["name"]),
-                item["year"] if item["year"] is not None else "",
-                item["media_type"],
-                ", ".join(others),
-                item["letterboxd_uri"],
-                item["justwatch_link"],
-            ]
-            ws_plat.append(row_vals)
-            r_idx = ws_plat.max_row
-            fill = cat_fills.get(tier_label, zebra_fill if r_idx % 2 == 0 else None)
-            for col in range(1, len(plat_cols) + 1):
-                c = ws_plat.cell(row=r_idx, column=col)
-                c.font = bold_font if col == 1 else base_font
-                c.border = border
-                if col == 2 and fill:
-                    c.fill = fill
-                elif r_idx % 2 == 0 and col != 2:
-                    c.fill = zebra_fill
-            if item["letterboxd_uri"]:
-                c_lb = ws_plat.cell(row=r_idx, column=7)
-                c_lb.hyperlink = item["letterboxd_uri"]
-                c_lb.font = link_font
-            if item["justwatch_link"]:
-                c_jw = ws_plat.cell(row=r_idx, column=8)
-                c_jw.hyperlink = item["justwatch_link"]
-                c_jw.font = link_font
+        tier_fill = cat_fills.get(tier_label)
+        overrides = {2: tier_fill} if tier_fill else None
+        for item in sorted(items, key=lambda x: (x["name"].lower(), x["year"] or 0)):
+            ws_plat.append(
+                [
+                    platform_label,
+                    tier_label,
+                    _safe_excel_text(item["name"]),
+                    item["year"] if item["year"] is not None else "",
+                    item["media_type"],
+                    _other_streaming_platforms(item, platform_label),
+                    item["letterboxd_uri"],
+                    item["justwatch_link"],
+                ]
+            )
+            style_data_row(
+                ws_plat,
+                ws_plat.max_row,
+                len(plat_cols),
+                bold_cols=(1,),
+                fill_overrides=overrides,
+                link_cols=(7, 8),
+            )
 
     for plat in sorted_native_platforms:
         write_platform_rows(plat, "Native Subscription", native_by_platform[plat])
     for plat in sorted_free_platforms:
         write_platform_rows(plat, "Free / Ad-Supported", free_by_platform[plat])
-    for cat in (
-        "Cable / Live TV Only",
-        "Rent / Buy Only",
-        "Upcoming / Unreleased",
-        "Unavailable / Not Listed",
-        "Not Found on TMDB",
-        "Lookup Error",
-    ):
+    for cat in ORDERED_CATEGORIES[2:]:
         if fallback_buckets.get(cat):
             write_platform_rows(f"— {cat} —", cat, fallback_buckets[cat])
 
-    ws_plat.auto_filter.ref = f"A1:{get_column_letter(len(plat_cols))}{ws_plat.max_row}"
-    auto_fit_columns(ws_plat, {1: 28, 2: 24, 3: 44, 4: 10, 5: 14, 6: 32, 7: 26, 8: 32})
+    finalize_table_sheet(ws_plat, len(plat_cols), {1: 28, 2: 24, 3: 44, 4: 10, 5: 14, 6: 32, 7: 26, 8: 32})
 
     # -----------------------------------------------------------------------
     # Sheet 3: All Films (Master 1-Row-Per-Film Table)
     # -----------------------------------------------------------------------
     ws_all = wb.create_sheet("All Films (Master)")
-    master_cols = [
-        "Title",
-        "Year",
-        "Media Type",
-        "Primary Category",
-        "Native Subscription Platforms",
-        "Free / Ad-Supported",
-        "Cable / Live TV",
-        "Rent / Buy Available",
-        "Excluded Add-On Channels",
-        "TMDB Matched Title",
-        "TMDB Year",
-        "Match Score",
-        "Date Added",
-        "Letterboxd URI",
-        "JustWatch / TMDB Link",
-    ]
-    ws_all.append(master_cols)
-    style_header_row(ws_all, 1, len(master_cols))
-    ws_all.freeze_panes = "A2"
+    ws_all.append(list(MASTER_COLUMNS))
+    style_header_row(ws_all, 1, len(MASTER_COLUMNS))
 
-    # Sort master list by Primary Category priority, then first native platform, then Title
-    cat_rank = {c: i for i, c in enumerate(ordered_cats)}
+    cat_rank = {c: i for i, c in enumerate(ORDERED_CATEGORIES)}
     sorted_master = sorted(
         results,
         key=lambda r: (
             cat_rank.get(r["primary_category"], 99),
-            (r["native_subs"][0].lower() if r["native_subs"] else "zzz"),
+            r["native_subs"][0].lower() if r["native_subs"] else "zzz",
             r["name"].lower(),
         ),
     )
 
     for item in sorted_master:
-        row_vals = [
-            _safe_excel_text(item["name"]),
-            item["year"] if item["year"] is not None else "",
-            item["media_type"],
-            item["primary_category"],
-            ", ".join(item["native_subs"]),
-            ", ".join(item["free_ads"]),
-            ", ".join(item["cable_live"]),
-            "Yes" if item["has_rent_buy"] else "No",
-            ", ".join(item["excluded_addons"]),
-            _safe_excel_text(item["tmdb_title"]),
-            item["tmdb_year"] if item["tmdb_year"] is not None else "",
-            item["match_score"],
-            item["date_added"],
-            item["letterboxd_uri"],
-            item["justwatch_link"],
-        ]
-        ws_all.append(row_vals)
-        r_idx = ws_all.max_row
-        for col in range(1, len(master_cols) + 1):
-            c = ws_all.cell(row=r_idx, column=col)
-            c.font = base_font
-            c.border = border
-            if col == 4 and item["primary_category"] in cat_fills:
-                c.fill = cat_fills[item["primary_category"]]
-                c.font = bold_font
-            elif r_idx % 2 == 0:
-                c.fill = zebra_fill
-        if item["letterboxd_uri"]:
-            c_lb = ws_all.cell(row=r_idx, column=14)
-            c_lb.hyperlink = item["letterboxd_uri"]
-            c_lb.font = link_font
-        if item["justwatch_link"]:
-            c_jw = ws_all.cell(row=r_idx, column=15)
-            c_jw.hyperlink = item["justwatch_link"]
-            c_jw.font = link_font
+        ws_all.append(_master_row_values(item, escape_excel=True))
+        cat_fill = cat_fills.get(item["primary_category"])
+        style_data_row(
+            ws_all,
+            ws_all.max_row,
+            len(MASTER_COLUMNS),
+            bold_cols=(4,) if cat_fill else (),
+            fill_overrides={4: cat_fill} if cat_fill else None,
+            link_cols=(14, 15),
+        )
 
-    ws_all.auto_filter.ref = f"A1:{get_column_letter(len(master_cols))}{ws_all.max_row}"
-    auto_fit_columns(ws_all, {1: 42, 4: 24, 5: 34, 6: 26, 7: 22, 9: 34, 10: 36, 14: 26, 15: 32})
+    finalize_table_sheet(
+        ws_all, len(MASTER_COLUMNS), {1: 42, 4: 24, 5: 34, 6: 26, 7: 22, 9: 34, 10: 36, 14: 26, 15: 32}
+    )
 
     # -----------------------------------------------------------------------
-    # Optional: Separate worksheet tab per native streaming platform
+    # Optional: Separate worksheet tab per native platform + selected free tabs
     # -----------------------------------------------------------------------
     if include_platform_tabs:
         used_names = {ws.title.lower() for ws in wb.worksheets}
         for plat in sorted_native_platforms:
-            base_name = re.sub(r"[\\/*?:\[\]]", "", plat).strip(" '")[:31].strip(" '") or "Platform"
-            safe_name = base_name
-            suffix_num = 2
-            while safe_name.lower() in used_names:
-                suffix = f"_{suffix_num}"
-                safe_name = (base_name[: 31 - len(suffix)].rstrip(" '") + suffix)
-                suffix_num += 1
-            used_names.add(safe_name.lower())
-            ws_p = wb.create_sheet(safe_name)
-            cols = ["Title", "Year", "Media Type", "Also On", "Date Added", "Letterboxd Link"]
-            ws_p.append(cols)
-            style_header_row(ws_p, 1, len(cols))
-            ws_p.freeze_panes = "A2"
-            for item in sorted(native_by_platform[plat], key=lambda x: (x["name"].lower(), x["year"] or 0)):
-                others = [p for p in item["native_subs"] if p != plat]
-                ws_p.append(
-                    [
-                        _safe_excel_text(item["name"]),
-                        item["year"] if item["year"] is not None else "",
-                        item["media_type"],
-                        ", ".join(others),
-                        item["date_added"],
-                        item["letterboxd_uri"],
-                    ]
-                )
-                r_idx = ws_p.max_row
-                for col in range(1, len(cols) + 1):
-                    c = ws_p.cell(row=r_idx, column=col)
-                    c.font = base_font
-                    c.border = border
-                    if r_idx % 2 == 0:
-                        c.fill = zebra_fill
-                if item["letterboxd_uri"]:
-                    c_lb = ws_p.cell(row=r_idx, column=6)
-                    c_lb.hyperlink = item["letterboxd_uri"]
-                    c_lb.font = link_font
-            ws_p.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{ws_p.max_row}"
-            auto_fit_columns(ws_p, {1: 42, 4: 30, 6: 28})
+            write_platform_tab(used_names, plat, plat, native_by_platform[plat])
+
+        extra_tabs = [
+            (plat_key, tab_title, free_by_platform[plat_key])
+            for plat_key, tab_title in EXTRA_FREE_PLATFORM_TABS
+            if free_by_platform.get(plat_key)
+        ]
+        extra_tabs.sort(key=lambda t: (-len(t[2]), t[1].lower()))
+        for plat_key, tab_title, items in extra_tabs:
+            write_platform_tab(used_names, tab_title, plat_key, items)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
@@ -1077,47 +1068,12 @@ def _save_cache_atomic(cache_path: Path, cache: dict[str, Any]) -> None:
 
 
 def export_csv(results: list[dict[str, Any]], csv_output_path: Path) -> None:
-    fieldnames = [
-        "Title",
-        "Year",
-        "Media Type",
-        "Primary Category",
-        "Native Subscription Platforms",
-        "Free / Ad-Supported",
-        "Cable / Live TV",
-        "Rent / Buy Available",
-        "Excluded Add-On Channels",
-        "TMDB Matched Title",
-        "TMDB Year",
-        "Match Score",
-        "Date Added",
-        "Letterboxd URI",
-        "JustWatch / TMDB Link",
-    ]
     csv_output_path.parent.mkdir(parents=True, exist_ok=True)
     with csv_output_path.open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
+        writer = csv.writer(f)
+        writer.writerow(MASTER_COLUMNS)
         for r in results:
-            writer.writerow(
-                {
-                    "Title": r["name"],
-                    "Year": r["year"] if r["year"] is not None else "",
-                    "Media Type": r["media_type"],
-                    "Primary Category": r["primary_category"],
-                    "Native Subscription Platforms": ", ".join(r["native_subs"]),
-                    "Free / Ad-Supported": ", ".join(r["free_ads"]),
-                    "Cable / Live TV": ", ".join(r["cable_live"]),
-                    "Rent / Buy Available": "Yes" if r["has_rent_buy"] else "No",
-                    "Excluded Add-On Channels": ", ".join(r["excluded_addons"]),
-                    "TMDB Matched Title": r["tmdb_title"],
-                    "TMDB Year": r["tmdb_year"] if r["tmdb_year"] is not None else "",
-                    "Match Score": r["match_score"],
-                    "Date Added": r["date_added"],
-                    "Letterboxd URI": r["letterboxd_uri"],
-                    "JustWatch / TMDB Link": r["justwatch_link"],
-                }
-            )
+            writer.writerow(_master_row_values(r))
 
 
 def main() -> int:
@@ -1153,7 +1109,10 @@ def main() -> int:
     parser.add_argument(
         "--platform-tabs",
         action="store_true",
-        help="Also create an individual worksheet tab for each native streaming platform.",
+        help=(
+            "Also create an individual worksheet tab for each native streaming platform "
+            "plus Kanopy, Tubi, Hoopla, Fandango at Home, Plex, and YouTube."
+        ),
     )
     parser.add_argument(
         "--token",
@@ -1197,15 +1156,6 @@ def main() -> int:
         print(f"Error: CSV file not found: {args.csv_file}", file=sys.stderr)
         return 1
 
-    if not args.token and not args.api_key:
-        print(
-            "Error: Missing TMDB credentials.\n"
-            "Set TMDB_TOKEN (recommended v4 Read Access Token) or TMDB_API_KEY, or pass --token / --api-key.\n"
-            "Get a free key at: https://www.themoviedb.org/settings/api",
-            file=sys.stderr,
-        )
-        return 1
-
     try:
         entries = load_watchlist_csv(args.csv_file)
     except ValueError as exc:
@@ -1223,13 +1173,27 @@ def main() -> int:
         except Exception:
             cache = {}
 
-    client = TMDBClient(token=args.token, api_key=args.api_key)
-    try:
-        needs_network = args.refresh or any(
-            (cache.get(f"{region}::{e['name']}::{e['year']}") or {}).get("_cache_version") != CACHE_SCHEMA_VERSION
-            for e in entries
-        )
-        if needs_network:
+    results_by_idx: dict[int, dict[str, Any]] = {}
+    pending_entries: list[dict[str, Any]] = []
+    for entry in entries:
+        cached = None if args.refresh else cache.get(_cache_key(region, entry))
+        if _is_valid_cache_hit(cached):
+            results_by_idx[entry["row_index"]] = {**entry, **cached}
+        else:
+            pending_entries.append(entry)
+
+    errors = 0
+    if pending_entries:
+        if not args.token and not args.api_key:
+            print(
+                "Error: Missing TMDB credentials.\n"
+                "Set TMDB_TOKEN (recommended v4 Read Access Token) or TMDB_API_KEY, or pass --token / --api-key.\n"
+                "Get a free key at: https://www.themoviedb.org/settings/api",
+                file=sys.stderr,
+            )
+            return 1
+
+        with TMDBClient(token=args.token, api_key=args.api_key) as client:
             try:
                 client.verify_credentials()
             except TMDBAuthError as exc:
@@ -1239,64 +1203,51 @@ def main() -> int:
                 print(f"Error: Could not reach TMDB API: {exc}", file=sys.stderr)
                 return 1
 
-        results: list[dict[str, Any]] = [None] * len(entries)  # type: ignore[list-item]
-        start = time.time()
-        completed = 0
-        errors = 0
-        cache_lock = threading.Lock()
+            start = time.time()
+            completed = len(results_by_idx)
+            cache_lock = threading.Lock()
 
-        try:
-            with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-                future_map = {
-                    pool.submit(process_entry, entry, client, region, cache, cache_lock, args.refresh): entry
-                    for entry in entries
-                }
-                for future in as_completed(future_map):
-                    entry = future_map[future]
-                    try:
-                        res = future.result()
-                        results[entry["row_index"]] = res
-                    except TMDBAuthError as exc:
-                        print(f"\nError: {exc}", file=sys.stderr)
-                        return 1
-                    except Exception as exc:
-                        errors += 1
-                        results[entry["row_index"]] = {
-                            **entry,
-                            "media_type": "Error",
-                            "tmdb_id": None,
-                            "tmdb_title": "",
-                            "tmdb_year": None,
-                            "tmdb_release_date": "",
-                            "match_score": 0.0,
-                            "native_subs": [],
-                            "free_ads": [],
-                            "cable_live": [],
-                            "excluded_addons": [],
-                            "has_rent_buy": False,
-                            "primary_category": "Lookup Error",
-                            "justwatch_link": "",
-                        }
-                        print(f"\n[WARN] Failed '{entry['name']}' ({entry['year']}): {exc}", file=sys.stderr)
-                    completed += 1
-                    if completed % 15 == 0 or completed == len(entries):
-                        elapsed = time.time() - start
-                        print(
-                            f"\rProcessed {completed}/{len(entries)} titles ({elapsed:.1f}s)...",
-                            end="",
-                            flush=True,
-                        )
-        except KeyboardInterrupt:
-            print("\nInterrupted! Saving partial cache so your next run resumes quickly...", file=sys.stderr)
+            try:
+                with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+                    future_map = {
+                        pool.submit(process_entry, entry, client, region, cache, cache_lock, args.refresh): entry
+                        for entry in pending_entries
+                    }
+                    for future in as_completed(future_map):
+                        entry = future_map[future]
+                        try:
+                            results_by_idx[entry["row_index"]] = future.result()
+                        except TMDBAuthError as exc:
+                            print(f"\nError: {exc}", file=sys.stderr)
+                            return 1
+                        except Exception as exc:
+                            errors += 1
+                            results_by_idx[entry["row_index"]] = {
+                                **entry,
+                                **_empty_result("Lookup Error", media_type="Error"),
+                            }
+                            print(f"\n[WARN] Failed '{entry['name']}' ({entry['year']}): {exc}", file=sys.stderr)
+                        completed += 1
+                        if completed % 15 == 0 or completed == len(entries):
+                            elapsed = time.time() - start
+                            print(
+                                f"\rProcessed {completed}/{len(entries)} titles ({elapsed:.1f}s)...",
+                                end="",
+                                flush=True,
+                            )
+            except KeyboardInterrupt:
+                print("\nInterrupted! Saving partial cache so your next run resumes quickly...", file=sys.stderr)
+                with cache_lock:
+                    _save_cache_atomic(args.cache, cache)
+                return 130
+
+            print()
             with cache_lock:
                 _save_cache_atomic(args.cache, cache)
-            return 130
+    else:
+        print(f"Using cached data for all {len(entries)} titles (pass --refresh to re-query TMDB).")
 
-        print()
-        with cache_lock:
-            _save_cache_atomic(args.cache, cache)
-    finally:
-        client.close()
+    results = [results_by_idx[i] for i in range(len(entries))]
 
     build_excel_workbook(
         results,
@@ -1310,7 +1261,6 @@ def main() -> int:
         export_csv(results, args.csv_out)
         print(f"Saved CSV export:     {args.csv_out.resolve()}")
 
-    # Quick console summary
     counts = Counter(r["primary_category"] for r in results)
     print("\n--- Summary ---")
     for k, v in counts.most_common():
