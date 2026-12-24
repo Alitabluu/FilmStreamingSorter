@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -47,6 +48,8 @@ from typing import Any
 
 try:
    import requests
+   from requests.adapters import HTTPAdapter
+   import urllib3
    from openpyxl import Workbook
    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
    from openpyxl.utils import get_column_letter
@@ -71,6 +74,8 @@ _INVALID_SHEET_RE = re.compile(r"[\\/*?:\[\]]")
 _TITLE_YEAR_RE = re.compile(r"^(.*?)\s+\((\d{4})\)$")
 _LETTERBOXD_URL_RE = re.compile(r"^(?:https?://)?(?:www\.)?letterboxd\.com/([A-Za-z0-9_.-]+)(?:/.*)?$", re.IGNORECASE)
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_CSV_EXPORT_USER_RE = re.compile(r"^watchlist-([A-Za-z0-9_.-]+)-\d{4}-\d{2}-\d{2}(?:-|$)", re.IGNORECASE)
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _JSONLD_RE = re.compile(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', re.S | re.I)
 _CDATA_RE = re.compile(r"^/\*\s*<!\[CDATA\[\s*\*/|/\*\s*\]\]>\s*\*/$")
 _LB_FOOTER_RE = re.compile(r'<p\b[^>]*class="[^"]*\btext-footer\b[^"]*"[^>]*>(.*?)</p>', re.S | re.I)
@@ -461,6 +466,70 @@ def _parse_retry_after(header_val: str | None, default: float) -> float:
       return default
 
 
+class _IPv4HTTPSConnection(urllib3.connection.HTTPSConnection):
+   """HTTPSConnection restricted to IPv4 without mutating global urllib3 state."""
+
+   def _new_conn(self) -> socket.socket:
+      dns_host = getattr(self, "_dns_host", self.host)
+      try:
+         err: OSError | None = None
+         sock: socket.socket | None = None
+         for af, socktype, proto, _, sa in socket.getaddrinfo(
+            dns_host, self.port, socket.AF_INET, socket.SOCK_STREAM
+         ):
+            try:
+               sock = socket.socket(af, socktype, proto)
+               if self.socket_options:
+                  for opt in self.socket_options:
+                     sock.setsockopt(*opt)
+               if self.timeout is None or isinstance(self.timeout, (int, float)):
+                  sock.settimeout(self.timeout)
+               if self.source_address:
+                  sock.bind(self.source_address)
+               sock.connect(sa)
+               sys.audit("http.client.connect", self, self.host, self.port)
+               err = None
+               return sock
+            except OSError as exc:
+               err = exc
+               if sock is not None:
+                  sock.close()
+                  sock = None
+         if err is not None:
+            raise err
+         raise OSError("getaddrinfo returned no IPv4 addresses")
+      except socket.gaierror as exc:
+         name_err = getattr(urllib3.exceptions, "NameResolutionError", None)
+         if name_err is not None:
+            raise name_err(self.host, self, exc) from exc
+         raise urllib3.exceptions.NewConnectionError(
+            self, f"Failed to resolve IPv4 address for {self.host}: {exc}"
+         ) from exc
+      except TimeoutError as exc:
+         raise urllib3.exceptions.ConnectTimeoutError(
+            self, f"Connection to {self.host} timed out. (connect timeout={self.timeout})"
+         ) from exc
+      except OSError as exc:
+         raise urllib3.exceptions.NewConnectionError(
+            self, f"Failed to establish a new IPv4 connection: {exc}"
+         ) from exc
+
+
+class _IPv4HTTPSConnectionPool(urllib3.connectionpool.HTTPSConnectionPool):
+   ConnectionCls = _IPv4HTTPSConnection
+
+
+class _IPv4HTTPAdapter(HTTPAdapter):
+   def init_poolmanager(
+      self, connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any
+   ) -> None:
+      super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+      self.poolmanager.pool_classes_by_scheme = {
+         **self.poolmanager.pool_classes_by_scheme,
+         "https": _IPv4HTTPSConnectionPool,
+      }
+
+
 class TMDBClient:
    def __init__(self, token: str | None = None, api_key: str | None = None, timeout: int = 15):
       if not token and not api_key:
@@ -471,6 +540,7 @@ class TMDBClient:
       self._local = threading.local()
       self._sessions: list[requests.Session] = []
       self._sessions_lock = threading.Lock()
+      self._prefer_ipv4 = False
       self._genre_maps: dict[str, dict[int, str]] = {}
       self._genre_lock = threading.Lock()
 
@@ -480,14 +550,17 @@ class TMDBClient:
    def __exit__(self, *_: Any) -> None:
       self.close()
 
-   def _get_session(self) -> requests.Session:
-      sess = getattr(self._local, "session", None)
+   def _get_session(self, *, ipv4: bool = False) -> requests.Session:
+      attr = "ipv4_session" if ipv4 else "session"
+      sess = getattr(self._local, attr, None)
       if sess is None:
          sess = requests.Session()
+         if ipv4:
+            sess.mount("https://", _IPv4HTTPAdapter())
          sess.headers["Accept"] = "application/json"
          if self.token:
             sess.headers["Authorization"] = f"Bearer {self.token}"
-         self._local.session = sess
+         setattr(self._local, attr, sess)
          with self._sessions_lock:
             self._sessions.append(sess)
       return sess
@@ -503,7 +576,7 @@ class TMDBClient:
 
    def verify_credentials(self) -> None:
       """Fail fast before processing the full watchlist if TMDB credentials are invalid."""
-      self._get("/authentication", max_retries=2)
+      self._get("/authentication", max_retries=3)
 
    def load_genre_maps(self) -> None:
       """Fetch TMDB genre ID -> name maps for movies and TV (2 lightweight calls total)."""
@@ -513,7 +586,7 @@ class TMDBClient:
    def _ensure_genre_map(self, media_type: str) -> dict[int, str]:
       with self._genre_lock:
          if media_type not in self._genre_maps:
-            data = self._get(f"/genre/{media_type}/list", max_retries=2)
+            data = self._get(f"/genre/{media_type}/list", max_retries=3)
             self._genre_maps[media_type] = {
                int(g["id"]): str(g["name"])
                for g in data.get("genres", [])
@@ -543,20 +616,33 @@ class TMDBClient:
       if not self.token and self.api_key:
          query["api_key"] = self.api_key
 
-      session = self._get_session()
       attempts = max(1, max_retries)
       backoff = 1.0
+      use_ipv4 = self._prefer_ipv4
+      tried_ipv4_fallback = False
 
       for attempt in range(attempts):
          is_last = attempt == attempts - 1
+         session = self._get_session(ipv4=use_ipv4)
          try:
             resp = session.get(url, params=query, timeout=self.timeout)
          except requests.RequestException as exc:
             if is_last:
                raise RuntimeError(f"Network error on TMDB request {path}: {exc}") from exc
+            if isinstance(exc, requests.ConnectionError) and not use_ipv4 and not tried_ipv4_fallback:
+               # Retry immediately over IPv4 in case IPv6 TLS handshakes are being reset
+               use_ipv4 = True
+               tried_ipv4_fallback = True
+               continue
+            if use_ipv4 and not self._prefer_ipv4:
+               # IPv4 fallback also failed (e.g., IPv6-only network); revert to OS default
+               use_ipv4 = False
             time.sleep(backoff)
             backoff = min(backoff * 2, 10.0)
             continue
+
+         if use_ipv4 and not self._prefer_ipv4:
+            self._prefer_ipv4 = True
 
          status = resp.status_code
          if status == 200:
@@ -944,6 +1030,24 @@ def resolve_input_source(source: str) -> tuple[str, Path | str]:
          "(e.g., alita_99), or a Letterboxd watchlist URL."
       )
    return "username", username
+
+
+def _default_output_path(source_kind: str, source_val: Path | str) -> Path:
+   if source_kind == "username":
+      account = str(source_val).strip(".")
+   else:
+      assert isinstance(source_val, Path)
+      stem = source_val.stem.strip()
+      m = _CSV_EXPORT_USER_RE.match(stem)
+      if m:
+         account = m.group(1).strip(".")
+      elif stem.lower() in ("watchlist", "letterboxd_watchlist"):
+         account = ""
+      else:
+         account = _SAFE_FILENAME_RE.sub("_", stem).strip("._")
+   if account:
+      return Path(f"{account}_letterboxd_watchlist.xlsx")
+   return Path("letterboxd_watchlist.xlsx")
 
 
 def load_watchlist_csv(csv_path: Path) -> list[dict[str, Any]]:
@@ -1694,8 +1798,11 @@ def main() -> int:
    parser.add_argument(
       "--output",
       type=Path,
-      default=Path("letterboxd_streaming_sorted.xlsx"),
-      help="Output Excel workbook path (default: letterboxd_streaming_sorted.xlsx).",
+      default=None,
+      help=(
+         "Output Excel workbook path "
+         "(default: <account>_letterboxd_watchlist.xlsx)."
+      ),
    )
    parser.add_argument(
       "--csv-out",
@@ -1779,6 +1886,8 @@ def main() -> int:
    if not entries:
       print(f"No titles found in {source_label}.", file=sys.stderr)
       return 1
+
+   output_path = args.output if args.output is not None else _default_output_path(source_kind, source_val)
 
    print(f"Loaded {len(entries)} titles from {source_label} (Region: {region})")
 
@@ -1882,11 +1991,11 @@ def main() -> int:
 
    build_excel_workbook(
       results,
-      output_path=args.output,
+      output_path=output_path,
       region=region,
       include_platform_tabs=args.platform_tabs,
    )
-   print(f"Saved Excel workbook: {args.output.resolve()}")
+   print(f"Saved Excel workbook: {output_path.resolve()}")
 
    if args.csv_out:
       export_csv(results, args.csv_out)
